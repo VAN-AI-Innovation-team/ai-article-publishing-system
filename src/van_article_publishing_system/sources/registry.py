@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import unicodedata
 from urllib.parse import urlsplit
 
 import yaml
@@ -31,6 +32,8 @@ _SOURCE_FIELDS = frozenset(
         "active",
         "approved",
         "usage_terms_confirmed",
+        "aliases",
+        "site_source_id",
     }
 )
 
@@ -70,6 +73,8 @@ class Source:
     approved: bool
     usage_terms_confirmed: bool
     feed_url: str | None = None
+    aliases: tuple[str, ...] = ()
+    site_source_id: str | None = None
 
     @property
     def eligible_for_collection(self) -> bool:
@@ -101,6 +106,30 @@ class SourceRegistry:
     sources: tuple[Source, ...]
     issues: tuple[SourceIssue, ...]
 
+    def find_candidates(
+        self, *, name: str | None = None, url: str | None = None,
+        site_source_id: str | None = None,
+    ) -> tuple[Source, ...]:
+        """Return possible matches for review without merging or modifying sources.
+
+        Names and aliases use Unicode normalization and case folding. A shared
+        hostname is only a candidate signal and may identify multiple sources.
+        """
+        query_name = _normalize_name(name) if name else ""
+        query_host = _source_host(url)
+        query_id = site_source_id.strip() if site_source_id else ""
+        return tuple(
+            source for source in self.sources
+            if (
+                (query_id and source.site_source_id == query_id)
+                or (query_name and any(
+                    _normalize_name(value) == query_name
+                    for value in (source.name, *source.aliases)
+                ))
+                or (query_host and _source_host(source.url) == query_host)
+            )
+        )
+
     @property
     def eligible_sources(self) -> tuple[Source, ...]:
         """Return only sources explicitly enabled and approved for use."""
@@ -110,6 +139,17 @@ class SourceRegistry:
 
 class SourceRegistryLoadError(ValueError):
     """Raised when the registry file cannot be read or parsed as YAML."""
+
+
+def _normalize_name(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _source_host(value: str | None) -> str | None:
+    if not value or not _is_valid_http_url(value.strip()):
+        return None
+    host = urlsplit(value.strip()).hostname
+    return host.removeprefix("www.").lower() if host else None
 
 
 def load_source_registry(path: str | Path) -> SourceRegistry:
@@ -148,6 +188,7 @@ def load_source_registry(path: str | Path) -> SourceRegistry:
     sources: list[Source] = []
     issues: list[SourceIssue] = []
     seen_ids: set[str] = set()
+    seen_site_ids: set[str] = set()
 
     for index, raw_source in enumerate(raw_sources):
         fallback_id = f"entry-{index + 1}"
@@ -180,6 +221,19 @@ def load_source_registry(path: str | Path) -> SourceRegistry:
             not isinstance(region_language, str) or not region_language.strip()
         ):
             entry_issues.append("'region_language' must be a non-empty string when provided.")
+
+        aliases = raw_source.get("aliases", [])
+        if not isinstance(aliases, list) or any(
+            not isinstance(alias, str) or not alias.strip() for alias in aliases
+        ):
+            entry_issues.append("'aliases' must be a list of non-empty strings.")
+
+        site_source_id = raw_source.get("site_source_id")
+        if site_source_id is not None:
+            if not isinstance(site_source_id, str) or not site_source_id.strip():
+                entry_issues.append("'site_source_id' must be a non-empty string or null.")
+            elif site_source_id.strip() in seen_site_ids:
+                entry_issues.append("'site_source_id' is duplicated in the registry.")
 
         if isinstance(source_id, str) and source_id.strip():
             if not _SOURCE_ID_PATTERN.fullmatch(source_id.strip()):
@@ -242,6 +296,9 @@ def load_source_registry(path: str | Path) -> SourceRegistry:
             issues.extend(SourceIssue(issue_id, message) for message in entry_issues)
             continue
 
+        if site_source_id is not None:
+            seen_site_ids.add(site_source_id.strip())
+
         sources.append(
             Source(
                 source_id=source_id.strip(),
@@ -256,6 +313,8 @@ def load_source_registry(path: str | Path) -> SourceRegistry:
                 approved=approved,
                 usage_terms_confirmed=usage_terms_confirmed,
                 feed_url=(feed_url.strip() if feed_url else None),
+                aliases=tuple(alias.strip() for alias in aliases),
+                site_source_id=(site_source_id.strip() if site_source_id else None),
             )
         )
 

@@ -5,6 +5,8 @@ sources:
   - id: "G01"
     name: "로이터"
     url: "https://www.reuters.com/"
+    aliases: ["Reuters", "로이터통신"]
+    site_source_id: null
     source_type: "foreign_media"
     region_language: "영국 · 영어"
     collection_method: null
