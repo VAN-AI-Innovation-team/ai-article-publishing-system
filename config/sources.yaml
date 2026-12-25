@@ -3707,3 +3707,39 @@ sources:
     active: false
     approved: true
     usage_terms_confirmed: false
+  - id: S158
+    name: IPARK현대산업개발
+    url: https://www.ipark-dvp.com/ko/newsroom/news
+    site_source_id: ipark
+    source_type: domestic_press_release
+    region_language: 기업
+    collection_method: null
+    priority: null
+    poll_interval_seconds: null
+    active: false
+    approved: false
+    usage_terms_confirmed: false
+  - id: D01
+    name: 연합뉴스
+    url: https://www.yna.co.kr/
+    site_source_id: yonhap
+    source_type: domestic_media
+    region_language: 한국 · 한국어
+    collection_method: null
+    priority: null
+    poll_interval_seconds: null
+    active: false
+    approved: false
+    usage_terms_confirmed: false
+  - id: D02
+    name: SBS 뉴스
+    url: https://news.sbs.co.kr/
+    site_source_id: sbs
+    source_type: domestic_media
+    region_language: 한국 · 한국어
+    collection_method: null
+    priority: null
+    poll_interval_seconds: null
+    active: false
+    approved: false
+    usage_terms_confirmed: false

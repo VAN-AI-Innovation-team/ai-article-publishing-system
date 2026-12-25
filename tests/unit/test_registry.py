@@ -35,7 +35,7 @@ class SourceRegistryTests(unittest.TestCase):
     def test_planned_sources_load_as_inactive_pending_entries(self) -> None:
         registry = load_source_registry(PROJECT_ROOT / "config" / "sources.yaml")
         self.assertEqual(registry.issues, ())
-        self.assertEqual(len(registry.sources), 336)
+        self.assertEqual(len(registry.sources), 339)
         self.assertEqual(registry.eligible_sources, ())
         self.assertTrue(all(not source.active for source in registry.sources))
         self.assertTrue(all(not source.usage_terms_confirmed for source in registry.sources))
