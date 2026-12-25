@@ -38,6 +38,7 @@ sources:
     approved: true
     usage_terms_confirmed: false
   - id: "G04"
+    site_source_id: "bbc"
     name: "BBC News"
     url: "https://www.bbc.com/news"
     source_type: "foreign_media"
@@ -104,6 +105,7 @@ sources:
     approved: true
     usage_terms_confirmed: false
   - id: "G10"
+    site_source_id: "guardian"
     name: "가디언"
     url: "https://www.theguardian.com/international"
     source_type: "foreign_media"
@@ -2513,6 +2515,7 @@ sources:
     approved: true
     usage_terms_confirmed: false
   - id: "S50"
+    site_source_id: "seoul"
     name: "서울특별시청"
     url: "https://www.seoul.go.kr/news/news_report.do"
     source_type: "domestic_press_release"
@@ -2612,6 +2615,7 @@ sources:
     approved: true
     usage_terms_confirmed: false
   - id: "S59"
+    site_source_id: "seodaemun"
     name: "서울 서대문구"
     url: "https://www.sdm.go.kr/news/news/masscom.do"
     source_type: "domestic_press_release"
@@ -2656,6 +2660,7 @@ sources:
     approved: true
     usage_terms_confirmed: false
   - id: "S63"
+    site_source_id: "jongno"
     name: "서울 종로구"
     url: "https://www.jongno.go.kr/portal/bbs/selectBoardList.do?bbsId=BBSMSTR_000000001618&menuId=388338&menuNo=388338"
     source_type: "domestic_press_release"
@@ -2744,6 +2749,7 @@ sources:
     approved: true
     usage_terms_confirmed: false
   - id: "S71"
+    site_source_id: "daegu"
     name: "대구광역시"
     url: "https://info.daegu.go.kr/newshome/mtnmain.php?mkey=26&mtnkey=scatelist"
     source_type: "domestic_press_release"
@@ -2810,6 +2816,7 @@ sources:
     approved: true
     usage_terms_confirmed: false
   - id: "S77"
+    site_source_id: "suseong"
     name: "대구 수성구"
     url: "https://www.suseong.kr/index.do?menu_id=00000070"
     source_type: "domestic_press_release"
