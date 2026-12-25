@@ -74,7 +74,7 @@ class RegistryFeedUrlTests(unittest.TestCase):
     def test_planned_sources_still_load_without_feed_url(self) -> None:
         registry = load_source_registry(PROJECT_ROOT / "config" / "sources.yaml")
         self.assertEqual(registry.issues, ())
-        self.assertEqual(len(registry.sources), 336)
+        self.assertEqual(len(registry.sources), 339)
 
     def test_feed_url_is_loaded(self) -> None:
         registry = self.load([self.entry()])

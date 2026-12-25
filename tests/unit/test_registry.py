@@ -35,7 +35,7 @@ class SourceRegistryTests(unittest.TestCase):
     def test_planned_sources_load_as_inactive_pending_entries(self) -> None:
         registry = load_source_registry(PROJECT_ROOT / "config" / "sources.yaml")
         self.assertEqual(registry.issues, ())
-        self.assertEqual(len(registry.sources), 336)
+        self.assertEqual(len(registry.sources), 339)
         self.assertEqual(registry.eligible_sources, ())
         self.assertTrue(all(not source.active for source in registry.sources))
         self.assertTrue(all(not source.usage_terms_confirmed for source in registry.sources))
@@ -44,6 +44,51 @@ class SourceRegistryTests(unittest.TestCase):
         registry = self.load_entries([self.valid_source()])
         self.assertEqual(registry.issues, ())
         self.assertEqual([source.source_id for source in registry.eligible_sources], ["source-1"])
+
+    def test_identifiers_and_candidate_lookup(self) -> None:
+        registry = self.load_entries([
+            self.valid_source(aliases=["Example", "예시 뉴스"], site_source_id="site-42"),
+            self.valid_source(id="other", name="Other", url="https://other.example.org/"),
+        ])
+        self.assertEqual(registry.issues, ())
+        self.assertEqual(registry.sources[0].aliases, ("Example", "예시 뉴스"))
+        for query in (
+            {"name": "  EXAMPLE  "},
+            {"name": "예시   뉴스"},
+            {"site_source_id": "site-42"},
+            {"url": "https://www.example.com/another"},
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(
+                    [s.source_id for s in registry.find_candidates(**query)], ["source-1"]
+                )
+        self.assertEqual(registry.find_candidates(name="Unknown"), ())
+        self.assertEqual(registry.sources[1].aliases, ())
+        self.assertIsNone(registry.sources[1].site_source_id)
+
+    def test_shared_host_returns_all_candidates_without_merging(self) -> None:
+        registry = self.load_entries([
+            self.valid_source(),
+            self.valid_source(id="second", name="Other desk", url="https://example.com/desk"),
+        ])
+        self.assertEqual(
+            [s.source_id for s in registry.find_candidates(url="https://example.com/news")],
+            ["source-1", "second"],
+        )
+
+    def test_invalid_identifiers_are_reported(self) -> None:
+        registry = self.load_entries([
+            self.valid_source(id="first", site_source_id="site-42"),
+            self.valid_source(id="duplicate", site_source_id="site-42"),
+            self.valid_source(id="bad-alias", aliases="Example"),
+            self.valid_source(id="bad-item", aliases=["", 3]),
+            self.valid_source(id="bad-site", site_source_id=42),
+        ])
+        self.assertEqual([s.source_id for s in registry.sources], ["first"])
+        self.assertEqual(
+            {issue.source_id for issue in registry.issues},
+            {"duplicate", "bad-alias", "bad-item", "bad-site"},
+        )
 
     def test_source_needs_all_approval_conditions_to_be_eligible(self) -> None:
         for override in ({"active": False}, {"approved": False},
