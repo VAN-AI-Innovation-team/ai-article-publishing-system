@@ -6,7 +6,6 @@ production deployment should supply a shared transactional database.
 from __future__ import annotations
 import json
 import sqlite3
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,7 +18,7 @@ class OperationError(ValueError):
 class OperationsStore:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
-        with closing(self._connect()) as db, db:
+        with self._connect() as db:
             db.executescript('''
             CREATE TABLE IF NOT EXISTS events (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -61,7 +60,7 @@ class OperationsStore:
         if error_message and (len(error_message) > 200 or any(x in error_message.lower() for x in ('token=', 'password=', 'apikey=', 'authorization:'))):
             raise OperationError('Unsafe error message')
         now = datetime.now(timezone.utc).isoformat()
-        with closing(self._connect()) as db, db:
+        with self._connect() as db:
             cursor = db.execute('''INSERT INTO events
                 (article_id,event_type,actor_id,occurred_at,outcome,error_type,error_message,evidence_ref)
                 VALUES (?,?,?,?,?,?,?,?)''',
@@ -72,12 +71,12 @@ class OperationsStore:
             return event_id
 
     def history(self, article_id: str) -> list[dict]:
-        with closing(self._connect()) as db, db:
+        with self._connect() as db:
             rows = db.execute('SELECT * FROM events WHERE article_id=? ORDER BY id', (article_id,)).fetchall()
             return [dict(row) for row in rows]
 
     def pending_alerts(self) -> list[dict]:
-        with closing(self._connect()) as db, db:
+        with self._connect() as db:
             rows = db.execute('''SELECT alerts.id AS alert_id, events.article_id,
                 events.event_type, events.error_type, events.evidence_ref
                 FROM alerts JOIN events ON events.id=alerts.event_id
@@ -85,7 +84,7 @@ class OperationsStore:
             return [dict(row) for row in rows]
 
     def mark_alert_delivered(self, alert_id: int):
-        with closing(self._connect()) as db, db:
+        with self._connect() as db:
             cur = db.execute("UPDATE alerts SET status='delivered' WHERE id=? AND status='pending'", (alert_id,))
             if cur.rowcount != 1:
                 raise OperationError('Alert not pending')
