@@ -1,8 +1,10 @@
 """Scripted walk through the running demo over real HTTP on 127.0.0.1."""
 import http.client
 import re
-import threading
 import shutil
+import threading
+import time
+from dataclasses import replace
 from urllib.parse import urlencode
 
 import pytest
@@ -411,6 +413,107 @@ def test_authentication_failure_can_be_retried_after_check(server, web):
     assert len(server.desk.cms.drafts()) == 1
 
 
+# --- alerts and metrics ---------------------------------------------------------------------
+
+
+def test_program_itself_raises_the_long_wait_alert_once(tmp_path, site, monkeypatch, capsys):
+    """Starts the real ``main``: only its timer may raise the alert, not page loads."""
+    from van_article_publishing_system.web import __main__ as program, desk as desk_module
+    settings = tmp_path / "alerts.yaml"
+    settings.write_text("confirmed: false\nchannel: mock\nreview_wait_hours: 0.0000001\ncheck_every_minutes: 0.001\n",
+                        encoding="utf-8")
+    monkeypatch.setattr(desk_module, "ALERTS", settings)
+    ready, finish, found = threading.Event(), threading.Event(), {}
+
+    class Watched(DemoServer):
+        def serve_forever(self, *args):
+            found["server"] = self
+            threading.Thread(target=super().serve_forever, daemon=True).start()
+            ready.set()
+            finish.wait(30)
+            self.shutdown()
+    monkeypatch.setattr("van_article_publishing_system.web.server.DemoServer", Watched)
+    run = threading.Thread(target=program.main, args=(["--data", str(tmp_path), "--no-open", "--port", "0"],))
+    run.start()
+    try:
+        assert ready.wait(30)
+        desk = found["server"].desk
+
+        def overdue():
+            return [x for x in desk.ws.audit.recent(500) if x["event_type"] == "review_overdue"]
+        deadline = time.monotonic() + 10
+        while len(overdue()) < 6 and time.monotonic() < deadline:
+            time.sleep(.05)
+        checked = desk.alerts_checked_at
+        while desk.alerts_checked_at == checked and time.monotonic() < deadline:
+            time.sleep(.05)  # a second round must add nothing
+        web = Browser(found["server"])
+        page = [web.get("/history") for _ in range(3)][-1]
+        assert len(overdue()) == 6 == len({x["article_id"] for x in overdue()})
+        assert desk.ws.audit.pending_alerts() == [] and "검수 대기 시간 초과" in page
+        assert "예시값" in page and "모의 알림" in page
+    finally:
+        finish.set()
+        run.join(10)
+    assert not any(t.name == "alert-watcher" for t in threading.enumerate())
+    assert LIBRARY not in capsys.readouterr().out
+
+
+def test_page_loads_never_raise_alerts(server, web):
+    server.desk.alerts = replace(server.desk.alerts, review_wait_hours=1e-9)
+    for path in ("/", "/history", "/metrics", f"/article?id={find(server.desk, BUS)}"):
+        web.get(path)
+    assert not any(x["event_type"] == "review_overdue" for x in server.desk.ws.audit.recent(500))
+    assert server.desk.check_alerts() == 6 and server.desk.check_alerts() == 0
+
+
+def test_unusable_alert_settings_stop_the_program_before_any_reset(tmp_path, monkeypatch, capsys):
+    from van_article_publishing_system.web import __main__ as program, desk as desk_module
+    monkeypatch.setattr(desk_module, "ALERTS", tmp_path / "missing.yaml")
+    kept = tmp_path / "news-demo.sqlite"
+    kept.write_bytes(b"x")
+    assert program.main(["--data", str(tmp_path), "--no-open", "--reset"]) == 1
+    assert kept.exists() and "missing.yaml" in capsys.readouterr().out
+
+
+def test_sensitive_alert_leads_to_the_flagged_version(server, web, capsys):
+    desk, key = server.desk, find(server.desk, BUS)
+    old = desk.ws.review.get(key)
+    assert web.post("/flag", id=key)[0] == 303 and web.post("/flag", id=key)[0] == 303
+    fixed = {n: getattr(old, n).replace("63대", "36대").replace("김누리", "김나루")
+             for n in ("title", "lead", "body", "summary")}
+    assert web.post("/save", **fields(server, key, **fixed))[0] == 303
+    page = web.get("/history")
+    target = f"/evidence?id={key}&amp;revision=1"
+    assert page.count(target) == 1 and "민감 사안으로 표시" in page  # one alert for two clicks
+    shown = web.get(target.replace("&amp;", "&"))
+    assert "김누리" in shown and "원문에 없는 인명입니다" in shown and "지금은 버전 2입니다" in shown
+    assert "버전 1의 검증 근거" in shown and "김나루" in shown  # wrong text beside its source
+    for bad in ("0", "3", "x", "9" * 5000, "%C2%B2"):
+        assert web.request("GET", f"/evidence?id={key}&revision={bad}")[0] == 404
+    assert web.request("GET", "/evidence?id=none&revision=1")[0] == 404
+    stored = str(desk.ws.audit.recent(500)) + str(desk.notifier.delivered) + capsys.readouterr().out
+    assert all(x not in stored for x in ("김누리", "김나루", "물결교통", "36대"))
+
+
+def test_fixed_errors_stay_in_the_metrics_after_restart(server, web, tmp_path):
+    desk, key = server.desk, find(server.desk, BUS)
+    wrong = desk.metrics.article(key)["errors_remaining"]
+    assert wrong > 0
+    old = desk.ws.review.get(key)
+    fixed = {n: getattr(old, n).replace("63대", "36대").replace("김누리", "김나루")
+             for n in ("title", "lead", "body", "summary")}
+    assert web.post("/save", **fields(server, key, **fixed))[0] == 303
+    again = open_desk(tmp_path)
+    row = again.metrics.article(key)
+    assert (row["errors_found"], row["errors_fixed"], row["errors_remaining"]) == (wrong, wrong, 0)
+    page = web.get("/metrics")
+    assert f"{wrong} · {wrong} · 0" in page and "1건 / 6건" in page
+    assert page.count("연결 안 됨") == 2 and page.count("자료 없음</td>") == 6
+    article = web.get(f"/article?id={key}")
+    assert f"원문과 다른 문장이 {wrong}개 줄었습니다" in article and "김누리" in article
+
+
 # --- security ---------------------------------------------------------------------------
 
 
@@ -502,10 +605,11 @@ def test_hostile_values_everywhere_are_escaped(tmp_path):
     desk.run_intake()
     server = serve(desk)
     try:
-        from van_article_publishing_system.web.pages import link
+        from van_article_publishing_system.web.pages import evidence_link, link
+        desk.flag(item.item_id, "editor")
         web = Browser(server)
         web.role("approver")
-        texts = [web.get(p) for p in ("/?tab=all", link(item.item_id), "/history", "/metrics", "/cms")]
+        texts = [web.get(p) for p in ("/?tab=all", link(item.item_id), evidence_link(item.item_id, 1), "/history", "/metrics", "/cms")]
         texts.append(web.post("/reject", id=item.item_id, revision=1, **draft, category="", tags="", reason=BAD)[1])
         texts += [web.get(link(item.item_id)), web.get(link(item.item_id) + "&edit=1")]
         texts.append(web.request("GET", "/article?id=" + "%3Cscript%3Enone")[1])

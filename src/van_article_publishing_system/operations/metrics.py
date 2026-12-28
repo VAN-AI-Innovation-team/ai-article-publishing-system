@@ -62,6 +62,27 @@ class Metrics:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='draft_receipts'"
         ).fetchone())
 
+    def checks(self, article_id: str) -> list[dict]:
+        """Every completed check, with how the number of wrong items moved since the one before.
+
+        Numbers, not sentences, are compared: a reworded sentence that is still wrong is
+        not counted as fixed. One fix and one new mistake in the same save cancel out.
+        """
+        result, before = [], None
+        for check in self.workspace.checks(article_id):
+            facts = check["evidence"].facts
+            errors = sum(f.effective_status == "error" for f in facts)
+            result.append({
+                "revision": check["revision"], "checked_at": check["checked_at"], "errors": errors,
+                "needs_review": sum(f.effective_status == "needs_review" for f in facts),
+                "fixed": max(0, before - errors) if before is not None else 0,
+                "added": max(0, errors - before) if before is not None else errors,
+                "problems": [{"claim": f.claim, "evidence": f.evidence, "status": f.effective_status}
+                             for f in facts if f.effective_status != "normal"],
+            })
+            before = errors
+        return result
+
     def article(self, article_id: str) -> dict:
         ws = self.workspace
         with ws.lock, closing(ws.connect()) as db:
@@ -93,6 +114,9 @@ class Metrics:
                         receipt.update(json.loads(row[1]), observed_at=row[0])
             current_decisions = [e for e in decisions if
                                  e["evidence_ref"] == f"revision:{detail['article'].revision}"]
+            checks = self.checks(article_id)
+            for check in checks:
+                del check["problems"]  # metrics carry numbers only
             return {
                 "article_id": article_id, "created_at": intake[0],
                 "status": detail["article"].status,
@@ -102,6 +126,13 @@ class Metrics:
                 "rejections": sum(e["event_type"] == "rejected" for e in decisions),
                 "edits": edits,
                 "verification_errors": sum(s == "error" for s in detail["fact_statuses"]),
+                # These stay None when nothing was checked: unknown is not zero.
+                "first_draft_errors": checks[0]["errors"] if checks and checks[0]["revision"] == 1 else None,
+                "errors_found": sum(c["added"] for c in checks) if checks else None,
+                "errors_fixed": sum(c["fixed"] for c in checks) if checks else None,
+                "errors_remaining": (sum(s == "error" for s in detail["fact_statuses"])
+                                     if detail["facts"] else None),
+                "checks": checks,
                 "verification_needs_review": detail["verification_status"] != "normal",
                 "receipts": receipts,
             }
@@ -113,6 +144,12 @@ class Metrics:
             approvals = sum(a["approvals"] for a in articles)
             rejections = sum(a["rejections"] for a in articles)
             receipts = [r for a in articles for r in a["receipts"]]
+
+            def known(values):
+                """Sum of what was observed, or None when nothing was."""
+                values = [v for v in values if v is not None]
+                return sum(values) if values else None
+            first = [a["first_draft_errors"] for a in articles if a["first_draft_errors"] is not None]
             # Decision-event ratios, not current-state ratios; edits are per article.
             return {
                 "articles": n,
@@ -121,8 +158,15 @@ class Metrics:
                 "approval_rate": approvals / (approvals + rejections) if approvals + rejections else None,
                 "rejection_rate": rejections / (approvals + rejections) if approvals + rejections else None,
                 "verification_errors": sum(a["verification_errors"] for a in articles),
+                "first_drafts_checked": len(first),
+                "first_drafts_wrong": sum(n > 0 for n in first) if first else None,
+                "errors_found": known(a["errors_found"] for a in articles),
+                "errors_fixed": known(a["errors_fixed"] for a in articles),
+                "errors_remaining": known(a["errors_remaining"] for a in articles),
+                "unchecked_articles": sum(a["errors_remaining"] is None for a in articles),
                 "verification_pending_articles": sum(a["verification_needs_review"] for a in articles),
                 "real_drafts_uploaded": sum(r["state"] == "succeeded" and r["simulated"] is False for r in receipts),
                 "mock_drafts_uploaded": sum(r["state"] == "succeeded" and r["simulated"] is True for r in receipts),
-                "confirmed_publications": sum(r["published"] is True for r in receipts),
+                "confirmed_publications": known(r["published"] for r in receipts),
+                "views": known(r["views"] for r in receipts),
             }

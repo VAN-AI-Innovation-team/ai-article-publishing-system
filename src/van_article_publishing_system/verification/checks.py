@@ -13,9 +13,10 @@ import difflib
 import re
 
 from .config import Lexicon
+from .entities import organisations, people, same_person, without_legal_form
 from .extract import (
-    HANGUL, JOSA, OBJECT, SUBJECT, TARGET, Token, figures, is_korean, organisations, people,
-    quotes, sentences, squash, unbalanced_quotes, words,
+    HANGUL, JOSA, OBJECT, SUBJECT, TARGET, Token, figures, is_korean, quotes, sentences, squash,
+    unbalanced_quotes, words,
 )
 from .models import FIELDS, Claim, Draft, Finding, Report, SourceDocument
 from .names import NameDictionary
@@ -84,7 +85,11 @@ class _Checker:
         raw = f"{document.title}\n{document.body}"
         normalized = names.normalize(raw)[0]
         self.whole = raw if raw == normalized else f"{raw}\n{normalized}"
-        self.people = people(self.whole, lexicon)
+        candidates = people(self.whole, lexicon)
+        self.people = [p for p in candidates if p.certain]
+        # Names with a role word are looked for again in other sentences, still uncertain.
+        self.context = tuple(p for p in candidates if p.certain or p.value[1])
+        self.orgs = organisations(self.whole, lexicon, self.org_names)
         self.figures = figures(raw)
         self.quotes = [q for q in quotes(raw) if q.value == ("double",)]
         self.source_sentences = [raw[a:b] for a, b in sentences(raw)]
@@ -175,10 +180,15 @@ class _Checker:
     def _names(self, claim: Claim, cited: str, foreign: bool, add) -> None:
         missing = "needs_review" if foreign else "error"
         known = {p.value[0] for p in self.people}
-        for token in people(claim.text, self.lexicon):
+        for token in self._people_in(claim.text):
             name, title = token.value
+            if not token.certain and len(name) > 1:  # looks like a name, but nothing proves it
+                if not self._mentions(self.whole, name):
+                    add("person_unconfirmed", "needs_review",
+                        f"인명일 수 있는 말이 원문에 없습니다: {name}", token)
+                continue
             if len(name) == 1:
-                if not any(p.value[0][0] == name and _same_title(p.value[1], title)
+                if not any(same_person(p.value[0], name) and _same_title(p.value[1], title)
                            for p in self.people):
                     add("person_unconfirmed", "needs_review",
                         f"원문에서 '{name} {title}'에 해당하는 인물을 찾지 못했습니다.", token)
@@ -189,23 +199,37 @@ class _Checker:
                 add("person_not_in_source", missing, f"원문에 없는 인명입니다: {name}", token,
                     evidence=close[0] if close else "")
                 continue
-            titles = {p.value[1] for p in self.people if p.value[0] == name}
-            if titles and not any(_same_title(t, title) for t in titles):
+            titles = {p.value[1] for p in self.people if same_person(p.value[0], name) and p.value[1]}
+            if title and titles and not any(_same_title(t, title) for t in titles):
                 add("title_mismatch", "error",
                     f"원문의 직함과 다릅니다: {name} {title}", token,
                     evidence=", ".join(f"{name} {t}" for t in sorted(titles)))
             elif not self._mentions(cited, name):
                 add("name_outside_citation", "needs_review",
                     f"연결된 근거 문장에 없는 인명입니다: {name}", token)
+        for match in self.names.find(claim.text, self.names.names("person")):
+            entries = self.names.lookup(match["name"])
+            forms = {f for e in entries for f in (e.canonical, *e.aliases)}
+            if not any(self._mentions(self.whole, f) for f in forms):
+                add("person_not_in_source", missing,
+                    f"표기 사전에 있는 인물이지만 원문에 없습니다: {match['name']}",
+                    Token("person", *match.span("name"), match["name"]))
         for token in organisations(claim.text, self.lexicon, self.org_names):
+            core = without_legal_form(token.text, self.lexicon)
             forms = {token.text}
-            for entry in self.names.lookup(token.text):
+            for entry in self.names.lookup(token.text) or self.names.lookup(core):
                 forms |= {entry.canonical, *entry.aliases}
+            # "Acme Corp." is "Acme Corporation", but not "Acme Bank"
+            forms |= {o.text for o in self.orgs if core != token.text
+                      and without_legal_form(o.text, self.lexicon).casefold() == core.casefold()}
             if not any(self._mentions(self.whole, f) for f in forms):
                 add("org_not_in_source", missing, f"원문에 없는 기관명입니다: {token.text}", token)
             elif not any(self._mentions(cited, f) for f in forms):
                 add("name_outside_citation", "needs_review",
                     f"연결된 근거 문장에 없는 기관명입니다: {token.text}", token)
+
+    def _people_in(self, text: str) -> list[Token]:
+        return people(text, self.lexicon, self.context)
 
     def _part_of_name(self, text: str) -> bool:
         return len(text) > 1 and any(p.value[0] != text and p.value[0].startswith(text)
@@ -251,7 +275,7 @@ class _Checker:
 
     def _speaker(self, index: int, claim: Claim, quote: Token, wanted: str, add) -> None:
         before = [c.text for c in self.draft.claims[:index] if c.field == claim.field]
-        said, _ = self._find_speaker([*before, claim.text], len(before), quote.start)
+        said, unsure = self._find_speaker([*before, claim.text], len(before), quote.start)
         if said is None:
             return
         for i, sentence in enumerate(self.source_sentences):
@@ -262,22 +286,24 @@ class _Checker:
             if real is None:
                 add("speaker_unconfirmed", "needs_review",
                     f"원문에서 이 발언을 한 사람을 확인하지 못했습니다 (초안: {said}).", quote, sentence)
-            elif not (real == said or 1 in (len(real), len(said)) and real[0] == said[0]):
-                add("speaker_mismatch", "needs_review" if inferred else "error",
+            elif not same_person(real, said):
+                add("speaker_mismatch", "needs_review" if inferred or unsure else "error",
                     f"발언자가 다릅니다. 초안: {said}, 원문: {real}", quote, sentence)
             return
 
     def _find_speaker(self, texts: list[str], i: int, position: int) -> tuple[str | None, bool]:
-        """Nearest titled person acting as subject; earlier sentences count as inferred."""
+        """Nearest person acting as subject. The flag is True when that is only a guess:
+        the name is uncertain or was carried over from an earlier sentence."""
         inside = [(q.start, q.end) for q in quotes(texts[i])]
-        found = [p for p in people(texts[i], self.lexicon)
+        found = [p for p in self._people_in(texts[i])
                  if not any(a <= p.start < b for a, b in inside)]
         subjects = [p for p in found if _is_subject(p.josa)] or found
         if subjects:
             earlier = [p for p in subjects if p.start < position]
-            return (earlier[-1] if earlier else subjects[0]).value[0], False
+            speaker = earlier[-1] if earlier else subjects[0]
+            return speaker.value[0], not speaker.certain
         for text in reversed(texts[max(0, i - 2):i]):
-            if earlier := [p for p in people(text, self.lexicon) if _is_subject(p.josa)]:
+            if earlier := [p for p in self._people_in(text) if p.certain and _is_subject(p.josa)]:
                 return earlier[-1].value[0], True
         return None, True
 
@@ -288,8 +314,9 @@ class _Checker:
         source_words = words(joined)
         whole = [(stem + josa).casefold() for stem, josa, _, _ in source_words]
         ignore = self.lexicon.function_words
-        claim_words = [w for w in words(text)
-                       if w[0].casefold() not in ignore and w[0] + w[1] not in ignore]
+        legal = self.lexicon.english.legal_suffixes  # Corp. / Corporation: see _names
+        claim_words = [w for w in words(text) if w[0].casefold() not in legal and w[0].casefold() not in ignore
+                       and w[0] + w[1] not in ignore]
         novel = [w for w in claim_words if not _supported(w[0].casefold(), w[1], whole)
                  or self._part_of_name(w[0]) and w[0].casefold() not in whole]
         if novel:
@@ -316,6 +343,14 @@ class _Checker:
                               for _, n in real - used for t in plain):
             add("sign_changed", "needs_review", "수치 앞의 부호(+, -, ▲ 등)가 근거 문장과 다릅니다.",
                 evidence=joined)
+
+        if not is_korean(text):  # English has no particles; word order carries the roles
+            order = self._names_in_order(joined)
+            places = [order.index(n) for n in self._names_in_order(text) if n in order]
+            if places != sorted(places):
+                add("name_order_changed", "needs_review",
+                    "이름의 순서가 근거 문장과 다릅니다. 주체와 대상이 바뀌지 않았는지 확인하세요.",
+                    evidence=joined)
 
         roles: dict[str, set[str]] = {}
         for stem, role in self._roles(joined):
@@ -366,15 +401,19 @@ class _Checker:
             "여러 근거 문장을 합친 문장입니다. 주체와 내용의 연결을 확인하세요.", evidence=" / ".join(texts))
 
     def _roles(self, text: str) -> list[tuple[str, str]]:
-        found = [(p.value[0], p.josa) for p in people(text, self.lexicon)]
+        found = [(p.value[0], p.josa) for p in self._people_in(text)]
         found += [(stem, josa) for stem, josa, _, _ in words(text)
                   if stem not in self.lexicon.function_words]
         return [(stem, role) for stem, josa in found if (role := _role(josa))]
 
+    def _names_in_order(self, text: str) -> list[str]:
+        found = [*self._people_in(text), *organisations(text, self.lexicon, self.org_names)]
+        return [t.text for t in sorted(found, key=lambda t: t.start)]
+
     def _anchor(self, text: str, position: int) -> str | None:
         """The name or subject noun that a figure most likely belongs to."""
         start = text.rfind("\n", 0, position) + 1
-        named = people(text, self.lexicon) + organisations(text, self.lexicon, self.org_names)
+        named = [p for p in self._people_in(text) if p.certain] + organisations(text, self.lexicon, self.org_names)
         found = [(t.start, t.value[0]) for t in named]
         found += [(a, stem) for stem, josa, a, _ in words(text)
                   if josa in SUBJECT and stem not in self.lexicon.titles

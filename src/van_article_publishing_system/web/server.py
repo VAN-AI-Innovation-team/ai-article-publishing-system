@@ -141,11 +141,19 @@ class Handler(BaseHTTPRequestHandler):
             self._page("검수 목록", pages.listing(page, desk.views(), tab, desk.last_intake), path="/", notice=notice)
         elif parts.path == "/article":
             self._article(self._known(query.get("id", "")), notice=notice, edit=query.get("edit") == "1")
+        elif parts.path == "/evidence":
+            number = query.get("revision", "")
+            view = desk.evidence_view(self._known(query.get("id", "")),
+                                      int(number) if number.isdecimal() and len(number) < 10 else 0)
+            if view is None:
+                raise Refused(404, "없는 버전입니다.")
+            self._page("검증 근거", pages.evidence(view))
         elif parts.path == "/cms":
             self._page("모의 CMS", pages.cms(page, desk.cms.drafts(), desk.cms.mode), path="/cms", notice=notice)
         elif parts.path == "/history":
             content = pages.history(page, desk.ws.audit.failures(), desk.ws.audit.recent(50),
-                                    len(desk.notifier.delivered), self._title, desk.exists, desk.sources())
+                                    desk.recent_alerts(), desk.alerts, desk.alerts_checked_at,
+                                    self._title, desk.exists, desk.sources())
             self._page("기록·실패", content, path="/history", notice=notice)
         elif parts.path == "/metrics":
             rows = [(self._title(i), desk.metrics.article(i)) for i in desk.ws.ids()]
