@@ -17,5 +17,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"van_article_publishing_system.web" = ["*.css"]
+
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "issue11_editorial_review/tests"]
+pythonpath = [".", "issue11_editorial_review"]
