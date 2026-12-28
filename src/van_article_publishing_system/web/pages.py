@@ -97,6 +97,10 @@ def link(article_id: str) -> str:
     return "/article?id=" + quote(article_id, safe="")
 
 
+def evidence_link(article_id: str, revision: int) -> str:
+    return f"/evidence?id={quote(article_id, safe='')}&revision={revision}"
+
+
 def paragraphs(text: str) -> str:
     return "".join(f"<p>{e(p)}</p>" for p in text.split("\n") if p.strip())
 
@@ -166,7 +170,7 @@ def listing(page: Page, views: list[dict], tab: str, last: dict | None) -> str:
         if tab != "all" and v["state"] != tab:
             continue
         article, item = v["article"], v["item"]
-        since = datetime.fromisoformat(v["created_at"])
+        since = datetime.fromisoformat(v["waiting_since"])
         waited = f'<span>대기 {span((now - since).total_seconds())}</span>' if article.status in OPEN else ""
         rows += f"""<li><a href="{e(link(article.id))}"><span class="row-main"><strong>{e(article.title)}</strong>
 <span class="meta"><span>{e(item.source_name if item else "출처 없음")}</span><span>버전 {article.revision}</span>{waited}</span></span>
@@ -218,6 +222,24 @@ def _checks(v: dict) -> str:
     if good:
         out += f'<details><summary>원문을 그대로 옮긴 문장 {len(good)}개 보기</summary><ul class="facts">{"".join(map(row, good))}</ul></details>'
     return out
+
+
+def _check_history(checks: list[dict]) -> str:
+    """What each version got wrong, kept after the text was fixed."""
+    if not checks:
+        return '<p class="empty">끝난 대조가 없습니다.</p>'
+    rows = ""
+    for c in checks:
+        chips = "".join(chip((f"{FACTS[key][0]} {c[name]}", FACTS[key][1])) for key, name in
+                        (("error", "errors"), ("needs_review", "needs_review")) if c[name]) or chip(FACTS["normal"])
+        moved = f'<p>앞선 대조보다 원문과 다른 문장이 {c["fixed"]}개 줄었습니다.</p>' if c["fixed"] else ""
+        listed = "".join(
+            f'<li class="{FACTS[p["status"]][1]}"><div><strong>{e(p["claim"])}</strong>{chip(FACTS[p["status"]])}</div>'
+            f'<p class="cite">{e(p["evidence"])}</p></li>' for p in c["problems"])
+        listed = f'<details><summary>문제였던 문장 {len(c["problems"])}개 보기</summary><ul class="facts">{listed}</ul></details>' if listed else ""
+        at = when(c["checked_at"]) if c["checked_at"] else "대조 시각 기록 없음"
+        rows += f'<li><div><strong>버전 {c["revision"]}</strong><span class="chips">{chips}</span></div><p class="where">{at}</p>{moved}{listed}</li>'
+    return f'<ul class="facts">{rows}</ul>'
 
 
 def _fact_cards(notes: dict) -> str:
@@ -370,7 +392,8 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
 <div class="cols"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
 <div class="stack"><section class="panel" aria-labelledby="h-source"><h2 id="h-source">원문</h2>{_source(v)}</section>
 <section class="panel" aria-labelledby="h-facts"><div class="head"><h2 id="h-facts">원문 대조 결과</h2>{recheck}</div>
-<p class="hint">{sample}‘이상 없음’은 원문과 다른 점을 찾지 못했다는 뜻이지 사실이라는 뜻이 아닙니다.</p>{_checks(v)}</section></div></div>
+<p class="hint">{sample}‘이상 없음’은 원문과 다른 점을 찾지 못했다는 뜻이지 사실이라는 뜻이 아닙니다.</p>{_checks(v)}
+<h3>버전별 대조 이력</h3>{_check_history(v["checks"])}</section></div></div>
 <div class="cols"><section class="panel" aria-labelledby="h-rel"><h2 id="h-rel">관련 기사 제안</h2>
 <p class="hint">제목 단어가 겹쳐 자동으로 찾은 제안입니다. 같은 사안인지는 사람이 판단하세요.</p>{_related(related)}</section>
 <section class="panel" aria-labelledby="h-cards"><h2 id="h-cards">사실 카드</h2><details><summary>원문에서 뽑은 사실 {len(notes.get("facts", []))}개 보기</summary>{_fact_cards(notes)}</details></section></div>
@@ -379,6 +402,42 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
 
 
 # --- other screens ---
+
+def evidence(v: dict) -> str:
+    a = v["article"]
+    now = "지금 버전입니다." if a.revision == v["current"] else f"그 뒤 고쳐서 지금은 버전 {v['current']}입니다."
+    changed = '<p class="hint">이 기사는 원문이 바뀐 적이 있습니다. 오른쪽 원문은 지금 저장된 것이라 이 버전을 대조할 때와 다를 수 있습니다.</p>' if v["source_changed"] else ""
+    return f"""<p class="back"><a href="/history">← 기록·실패</a></p>
+<div class="head"><div><h1>버전 {a.revision}의 검증 근거</h1><p class="meta">{now}</p></div>
+<p class="jump"><a href="{e(link(a.id))}">기사 화면으로 가기</a></p></div>
+<div class="cols"><section class="panel"><h2>버전 {a.revision} 초안</h2><dl class="read"><dt>제목</dt><dd class="big">{e(a.title)}</dd>
+<dt>리드</dt><dd>{e(a.lead)}</dd><dt>본문</dt><dd>{paragraphs(a.body)}</dd><dt>요약</dt><dd>{e(a.summary)}</dd></dl></section>
+<div class="stack"><section class="panel"><h2>원문</h2>{_source(v)}{changed}</section>
+<section class="panel"><h2>원문 대조 결과</h2>{_checks(v)}<h3>이 버전의 대조 이력</h3>{_check_history(v["checks"])}</section></div></div>"""
+
+
+def _alerts(alerts: tuple[list[dict], int], settings, checked_at: str | None, title_of) -> str:
+    shown, total = alerts
+    rows = ""
+    for x in shown:
+        name, more = e(title_of(x["article_id"])), ""
+        if x["state"]:
+            name = f'<a href="{e(link(x["article_id"]))}">{name}</a>'
+        if x["revision"]:
+            more = f'<p><a href="{e(evidence_link(x["article_id"], x["revision"]))}">버전 {x["revision"]}의 검증 근거 보기</a></p>'
+        cause = f'<p>{e(ERRORS.get(x["error_type"], x["error_type"]))}</p>' if x["error_type"] else ""
+        state = f'<span>지금 상태: {STATES[x["state"]][0]}</span>' if x["state"] else ""
+        sent = "모의 알림으로 전달함" if x["delivery"] == "delivered" else "아직 전달하지 못함"
+        rows += f"""<li>{when(x["occurred_at"])}<div><strong>{e(EVENTS.get(x["event_type"], x["event_type"]))}</strong><p>{name}</p>{cause}{more}
+<p class="meta"><span>{sent}</span>{state}</p></div></li>"""
+    body = f'<ol class="timeline">{rows}</ol>' if rows else '<p class="empty">알림이 없습니다.</p>'
+    older = f"최근 {len(shown)}건만 보여 줍니다. " if total > len(shown) else ""
+    sample = "" if settings.confirmed else "운영 담당자가 확정하기 전의 <strong>예시값</strong>입니다. "
+    checked = f"마지막 확인 {when(checked_at)}." if checked_at else "아직 확인하지 않았습니다."
+    return f"""<section class="panel"><h2>운영 알림 {total}건</h2>{body}
+<p class="hint">{older}이 컴퓨터 안의 모의 알림이며 메신저나 이메일로 보내지 않습니다.</p>
+<p class="hint">검수 대기 기준 {settings.review_wait_hours:g}시간, 확인 간격 {settings.check_every_minutes:g}분. {sample}<code>config/alerts.yaml</code>에서 바꿉니다. {checked}</p></section>"""
+
 
 def cms(page: Page, drafts: list[dict], mode: str) -> str:
     buttons = "".join(f'<button name="mode" value="{k}" class="plain" aria-pressed="{"true" if k == mode else "false"}">{e(n)}</button>'
@@ -395,8 +454,8 @@ def cms(page: Page, drafts: list[dict], mode: str) -> str:
 <h2 class="section">받은 초안 {len(drafts)}건</h2>{f'<ul class="cards">{rows}</ul>' if rows else '<p class="empty">아직 받은 초안이 없습니다.</p>'}"""
 
 
-def history(page: Page, failures: list[dict], events: list[dict], alerts: int, title_of, known,
-            sources: list[dict] | None) -> str:
+def history(page: Page, failures: list[dict], events: list[dict], alerts, alert_settings,
+            alerts_checked_at: str | None, title_of, known, sources: list[dict] | None) -> str:
     def rows(items):
         out = ""
         for x in items:
@@ -415,16 +474,17 @@ def history(page: Page, failures: list[dict], events: list[dict], alerts: int, t
         cause = f'<p>{e(SOURCE_ERRORS.get(x["last_error_type"], "수집하지 못했습니다."))} 연속 실패 {e(x["consecutive_failures"])}회</p>' if failed else ""
         outlets += f"""<li><div><strong>{e(x["name"])}</strong>{chip(state)}</div>{cause}
 <p class="meta"><span>확인 {when(x.get("last_checked_at"))}</span><span>성공 {when(x.get("last_success_at")) if x.get("last_success_at") else "없음"}</span></p></li>"""
-    return f"""<h1>기록·실패</h1><div class="cols"><div class="stack"><section class="panel"><h2>수집처 상태</h2>
+    return f"""<h1>기록·실패</h1><div class="cols"><div class="stack">{_alerts(alerts, alert_settings, alerts_checked_at, title_of)}<section class="panel"><h2>수집처 상태</h2>
 <ul class="facts">{outlets}</ul><p class="hint">실패한 곳은 다음에 다시 확인합니다. 이미 받은 기사는 그대로 남아 있습니다.</p></section>
-<section class="panel"><h2>처리 실패 {len(failures)}건</h2>{rows(failures)}
-<p class="hint">모의 알림: 이번에 켠 뒤 {alerts}건. 실제 알림을 보낼 곳과 기준은 아직 정해지지 않았습니다.</p></section></div>
+<section class="panel"><h2>처리 실패 {len(failures)}건</h2>{rows(failures)}</section></div>
 <section class="panel"><h2>최근 처리 기록</h2>{rows(events)}</section></div>"""
 
 
 def metrics(page: Page, total: dict, articles: list[tuple[str, dict]]) -> str:
     def pct(value):
         return "자료 없음" if value is None else f"{value * 100:.0f}%"
+    def count(value, unit="건"):
+        return "자료 없음" if value is None else f"{value}{unit}"
     durations = []
     rows = ""
     for title, m in articles:
@@ -433,16 +493,28 @@ def metrics(page: Page, total: dict, articles: list[tuple[str, dict]]) -> str:
             took = (datetime.fromisoformat(m["review_completed_at"]) - datetime.fromisoformat(m["created_at"])).total_seconds()
             durations.append(took)
         sent = any(r["state"] == "succeeded" for r in m["receipts"])
+        if m["errors_found"] is None:
+            errors = "대조 안 됨"
+        else:
+            left = "모름" if m["errors_remaining"] is None else m["errors_remaining"]
+            errors = f'{m["errors_found"]} · {m["errors_fixed"]} · {left}'
+        views = [r["views"] for r in m["receipts"] if r["views"] is not None]
         rows += f"""<tr><th scope="row"><a href="{e(link(m["article_id"]))}">{e(title)}</a></th><td data-label="검수 시간">{span(took) if took is not None else "진행 중"}</td>
-<td data-label="수정">{m["edits"]}회</td><td data-label="원문과 다름">{m["verification_errors"]}건</td><td data-label="모의 전달">{"보냄" if sent else "안 보냄"}</td><td data-label="조회수">자료 없음</td></tr>"""
+<td data-label="수정">{m["edits"]}회</td><td data-label="틀린 문장 발견·고침·남음">{errors}</td><td data-label="모의 전달">{"보냄" if sent else "안 보냄"}</td><td data-label="조회수">{count(sum(views) if views else None, "회")}</td></tr>"""
     average = span(sum(durations) / len(durations)) if durations else "자료 없음"
     tiles = "".join(f"<div><dt>{name}</dt><dd>{value}</dd></div>" for name, value in (
         ("들어온 기사", f'{total["articles"]}건'), ("평균 검수 시간", average), ("고친 기사 비율", pct(total["edit_rate"])),
         ("승인 비율", pct(total["approval_rate"])), ("반려 비율", pct(total["rejection_rate"])),
-        ("원문과 다른 항목", f'{total["verification_errors"]}건'), ("모의 CMS에 보냄", f'{total["mock_drafts_uploaded"]}건'),
-        ("실제 공개·조회수", "연결 안 됨")))
-    return f"""<h1>지표</h1><p class="lede">이 데모에서 한 일만 셉니다. 승인·반려 비율은 결정 횟수로 계산합니다.</p><dl class="tiles">{tiles}</dl>
-<table><thead><tr><th>기사</th><th>검수 시간</th><th>수정</th><th>원문과 다름</th><th>모의 전달</th><th>조회수</th></tr></thead><tbody>{rows}</tbody></table>"""
+        ("처음부터 틀린 초안", "자료 없음" if total["first_drafts_wrong"] is None
+         else f'{total["first_drafts_wrong"]}건 / {total["first_drafts_checked"]}건'),
+        ("발견한 틀린 문장", count(total["errors_found"], "개")), ("고친 틀린 문장", count(total["errors_fixed"], "개")),
+        ("남은 틀린 문장", count(total["errors_remaining"], "개")
+         + (f' (대조 안 된 기사 {total["unchecked_articles"]}건 제외)' if total["unchecked_articles"] else "")),
+        ("모의 CMS에 보냄", f'{total["mock_drafts_uploaded"]}건'),
+        ("실제 공개", "연결 안 됨" if total["confirmed_publications"] is None else f'{total["confirmed_publications"]}건'),
+        ("실제 조회수", "연결 안 됨" if total["views"] is None else f'{total["views"]}회')))
+    return f"""<h1>지표</h1><p class="lede">이 데모에서 한 일만 셉니다. 승인·반려 비율은 결정 횟수로 계산합니다. 틀린 문장은 원문과 다르다고 나온 문장이며, 고친 뒤에도 기록이 남습니다.</p><dl class="tiles">{tiles}</dl>
+<table><thead><tr><th>기사</th><th>검수 시간</th><th>수정</th><th>틀린 문장<br>발견 · 고침 · 남음</th><th>모의 전달</th><th>조회수</th></tr></thead><tbody>{rows}</tbody></table>"""
 
 
 def message(title: str, text: str) -> str:

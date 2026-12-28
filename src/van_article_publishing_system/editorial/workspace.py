@@ -21,6 +21,15 @@ from van_article_publishing_system.operations.audit import OperationsStore
 from van_article_publishing_system.publishing.metadata import Metadata, Thumbnail
 
 
+OPEN = ("pending_review", "editing")
+
+
+def _evidence(revision: int, data: str) -> Evidence:
+    values = json.loads(data)
+    return Evidence(revision, tuple(Source(**s) for s in values["sources"]),
+                    tuple(FactCard(**f) for f in values["facts"]))
+
+
 class ReviewService(Protocol):
     def add(self, article): ...
     def get(self, article_id: str): ...
@@ -51,7 +60,47 @@ class Workspace:
                 article_id TEXT NOT NULL, revision INTEGER NOT NULL,
                 data TEXT NOT NULL, PRIMARY KEY(article_id, revision)
             );
+            CREATE TABLE IF NOT EXISTS verification_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                article_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                checked_at TEXT, data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_verification_history
+                ON verification_history(article_id, revision, id);
             """)
+            self._import_older_checks(db)
+
+    @staticmethod
+    def _import_older_checks(db):
+        """Databases made before the history table keep one result per revision; copy those.
+
+        Only adds rows, so it is safe to repeat. The time of such a check is unknown.
+        """
+        rows = db.execute("""SELECT article_id, revision, data FROM editorial_evidence e
+            WHERE NOT EXISTS (SELECT 1 FROM verification_history h
+                              WHERE h.article_id=e.article_id AND h.revision=e.revision)""").fetchall()
+        for row in rows:
+            try:
+                checked = _evidence(row["revision"], row["data"]).facts
+            except (ValueError, KeyError, TypeError):
+                continue  # an unreadable old row must not stop the program from starting
+            if checked:
+                db.execute("""INSERT INTO verification_history(article_id, revision, checked_at, data)
+                    VALUES (?, ?, NULL, ?)""", tuple(row))
+
+    @staticmethod
+    def _save_evidence(db, article_id: str, evidence: Evidence):
+        """Replace the current result and keep every different completed check."""
+        data = json.dumps(asdict(evidence))
+        db.execute("INSERT OR REPLACE INTO editorial_evidence VALUES (?, ?, ?)",
+                   (article_id, evidence.revision, data))
+        if not evidence.facts:  # cleared or not checked: that is not a result
+            return
+        last = db.execute("""SELECT data FROM verification_history WHERE article_id=? AND revision=?
+            ORDER BY id DESC LIMIT 1""", (article_id, evidence.revision)).fetchone()
+        if last is None or last[0] != data:
+            db.execute("""INSERT INTO verification_history(article_id, revision, checked_at, data)
+                VALUES (?, ?, ?, ?)""", (article_id, evidence.revision, utc_now(), data))
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=10)
@@ -74,8 +123,7 @@ class Workspace:
             with closing(self.connect()) as db, db:
                 db.execute("INSERT INTO editorial_intake VALUES (?, ?)", (article.id, utc_now()))
                 if evidence is not None:
-                    db.execute("INSERT INTO editorial_evidence VALUES (?, ?, ?)",
-                               (article.id, evidence.revision, json.dumps(asdict(evidence))))
+                    self._save_evidence(db, article.id, evidence)
             self.audit.record(article.id, "review_requested", evidence_ref="revision:1")
 
     def _check_editor(self, article_id, actor, role, revision):
@@ -84,7 +132,7 @@ class Workspace:
             raise EditorialError("Editor permission required")
         if article.revision != revision:
             raise EditorialError("Revision conflict")
-        if article.status not in ("pending_review", "editing"):
+        if article.status not in OPEN:
             raise EditorialError("Metadata and evidence are frozen outside active review")
         return article
 
@@ -92,8 +140,7 @@ class Workspace:
         with self.lock:
             self._check_editor(article_id, actor, role, evidence.revision)
             with closing(self.connect()) as db, db:
-                db.execute("INSERT OR REPLACE INTO editorial_evidence VALUES (?, ?, ?)",
-                           (article_id, evidence.revision, json.dumps(asdict(evidence))))
+                self._save_evidence(db, article_id, evidence)
 
     def set_metadata(self, article_id: str, revision: int, metadata: Metadata, *,
                      actor: str, role: str):
@@ -109,9 +156,27 @@ class Workspace:
                              (article_id, revision)).fetchone()
         if row is None:
             return Evidence(revision)
-        data = json.loads(row[0])
-        return Evidence(revision, tuple(Source(**s) for s in data["sources"]),
-                        tuple(FactCard(**f) for f in data["facts"]))
+        return _evidence(revision, row[0])
+
+    def checks(self, article_id: str) -> list[dict]:
+        """Every completed check of every revision, oldest first."""
+        with closing(self.connect()) as db:
+            rows = db.execute("""SELECT revision, checked_at, data FROM verification_history
+                WHERE article_id=? ORDER BY revision, id""", (article_id,)).fetchall()
+        return [{"revision": r["revision"], "checked_at": r["checked_at"],
+                 "evidence": _evidence(r["revision"], r["data"])} for r in rows]
+
+    def waiting_since(self, article_id: str) -> str:
+        """When the article last entered review. Edits during review do not restart it."""
+        for event in reversed(self.review.history(article_id)):
+            if event.before.status not in OPEN and event.after.status in OPEN:
+                return event.at
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT created_at FROM editorial_intake WHERE article_id=?",
+                             (article_id,)).fetchone()
+        if row is None:
+            raise EditorialError("Unknown article")
+        return row[0]
 
     def metadata(self, article_id: str, revision: int) -> Metadata | None:
         with closing(self.connect()) as db:
@@ -126,7 +191,7 @@ class Workspace:
     def pending(self) -> tuple:
         with self.lock:
             articles = (self.review.get(article_id) for article_id in self.ids())
-            return tuple(a for a in articles if a.status in ("pending_review", "editing"))
+            return tuple(a for a in articles if a.status in OPEN)
 
     def detail(self, article_id: str) -> dict:
         with self.lock:

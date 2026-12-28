@@ -18,7 +18,10 @@ def main(argv=None) -> int:
     parser.add_argument("--no-open", action="store_true", help="브라우저를 자동으로 열지 않음")
     args = parser.parse_args(argv)
     try:
-        from van_article_publishing_system.web.desk import EditorDesk
+        from van_article_publishing_system.operations.alerts import (
+            AlertConfigError, AlertWatcher, load_alert_settings,
+        )
+        from van_article_publishing_system.web import desk as desk_module
         from van_article_publishing_system.web.pipeline import build_pipeline
         from van_article_publishing_system.web.server import DemoServer
     except ModuleNotFoundError as exc:
@@ -27,6 +30,11 @@ def main(argv=None) -> int:
             return 1
         raise
 
+    try:
+        alerts = load_alert_settings(desk_module.ALERTS)
+    except AlertConfigError as exc:
+        print(f"알림 설정을 고친 뒤 다시 켜 주세요. {exc}")
+        return 1
     args.data.mkdir(parents=True, exist_ok=True)
     database = args.data / "news-demo.sqlite"
     if args.reset:
@@ -36,7 +44,7 @@ def main(argv=None) -> int:
         except PermissionError:
             print("데모가 이미 켜져 있습니다. 먼저 끄고 다시 해 주세요.")
             return 1
-    desk = EditorDesk(database, build_pipeline(args.data))
+    desk = desk_module.EditorDesk(database, build_pipeline(args.data), alerts)
     result = desk.run_intake()
     server = None
     for port in ([args.port] if args.port == 0 else range(args.port, args.port + 10)):
@@ -53,11 +61,14 @@ def main(argv=None) -> int:
     print(f"기사 검수 데모: {server.url}\n끄려면 이 창에서 Ctrl+C를 누르세요.", flush=True)
     if not args.no_open:
         webbrowser.open(server.url)
+    watcher = AlertWatcher(desk.check_alerts, alerts.check_every_minutes)
+    watcher.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n데모를 껐습니다.")
     finally:
+        watcher.stop()
         server.server_close()
     return 0
 
