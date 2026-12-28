@@ -160,17 +160,53 @@ def suggest_group(
             best = (rank, suggestion)
 
     for group_id, members in groups.items():
-        matches = [_group_match(item, member, rules) for member in members]
+        matches = [group_match(item, member, rules) for member in members]
         if matches and all(matches):
             consider(group_id, GroupSuggestion(
                 item.item_id, group_id, None, tuple(m for m in matches if m)))
     if best is None:
         for other in ungrouped:
-            match = _group_match(item, other, rules)
+            match = group_match(item, other, rules)
             if match:
                 consider(other.item_id, GroupSuggestion(
                     item.item_id, None, other.item_id, (match,)))
     return best[1] if best else None
+
+
+def arrange_groups(
+    items: Iterable[StoryItem], rules: StoryRules
+) -> list[dict[str, tuple[Match, ...]]]:
+    """Group items from scratch, oldest first, so the order of collection does not matter.
+
+    Returns each group's item IDs with the matches that placed them. ``items`` must
+    include everything that ``group_match`` connects to them.
+    """
+
+    ordered = sorted(
+        (item for item in items if missing_reason(item, rules) is None),
+        key=lambda item: (item.published_at, item.item_id),
+    )
+    by_id = {item.item_id: item for item in ordered}
+    groups: dict[str, dict[str, tuple[Match, ...]]] = {}
+    placed: set[str] = set()
+    for item in ordered:
+        if item.item_id in placed:
+            continue
+        suggestion = suggest_group(
+            item,
+            {key: [by_id[member] for member in group] for key, group in groups.items()},
+            [other for other in ordered if other.item_id not in placed],
+            rules,
+        )
+        if suggestion is None:
+            continue
+        key = suggestion.group_id
+        if key is None:
+            key = item.item_id
+            groups[key] = {suggestion.partner_id or "": ()}
+        groups[key][item.item_id] = suggestion.matches
+        placed.update(groups[key])
+    return list(groups.values())
 
 
 def suggest_follow_ups(
@@ -192,21 +228,8 @@ def suggest_follow_ups(
     for other, group_id in earlier:
         if other.item_id == item.item_id or (group_id is not None and group_id == own_group_id):
             continue
-        if other.published_at is None:
-            continue
-        gap = item.published_at - other.published_at  # type: ignore[operator]
-        if gap <= timedelta(0) or not (
-            timedelta(hours=rules.follow_up_min_gap_hours)
-            <= gap
-            <= timedelta(days=rules.follow_up_max_days)
-        ):
-            continue
-        match = _compare(item, other, rules)
-        if (
-            match is None
-            or match.similarity < rules.follow_up_min_similarity
-            or len(match.shared_words) < rules.follow_up_min_shared_words
-        ):
+        match = follow_up_match(item, other, rules)
+        if match is None:
             continue
         key = group_id or other.item_id
         if key not in best or match.similarity > best[key].match.similarity:
@@ -214,10 +237,38 @@ def suggest_follow_ups(
     return tuple(sorted(best.values(), key=lambda s: (-s.match.similarity, s.earlier_item_id)))
 
 
-def _group_match(item: StoryItem, other: StoryItem, rules: StoryRules) -> Match | None:
+def follow_up_match(item: StoryItem, other: StoryItem, rules: StoryRules) -> Match | None:
+    """Why ``item`` may follow the earlier ``other``, or None."""
+
+    if item.published_at is None or other.published_at is None:
+        return None
+    gap = item.published_at - other.published_at
+    if gap <= timedelta(0) or not (
+        timedelta(hours=rules.follow_up_min_gap_hours)
+        <= gap
+        <= timedelta(days=rules.follow_up_max_days)
+    ):
+        return None
+    match = _compare(item, other, rules)
+    if (
+        match is None
+        or match.similarity < rules.follow_up_min_similarity
+        or len(match.shared_words) < rules.follow_up_min_shared_words
+    ):
+        return None
+    return match
+
+
+def group_match(item: StoryItem, other: StoryItem, rules: StoryRules) -> Match | None:
+    """Why two items may be the same story, or None. The order of the two does not matter."""
+
     if item.item_id == other.item_id:
         return None
     if rules.require_different_sources and item.source_id == other.source_id:
+        return None
+    if item.published_at is None or other.published_at is None or (
+        abs(item.published_at - other.published_at) > timedelta(hours=rules.group_window_hours, minutes=1)
+    ):  # clearly outside; the exact check below uses rounded hours
         return None
     match = _compare(item, other, rules)
     if (
