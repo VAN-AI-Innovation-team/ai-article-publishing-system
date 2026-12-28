@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from operations import OperationsStore, OperationError
+from van_article_publishing_system.operations.audit import OperationsStore, OperationError
 
 class OperationsTests(unittest.TestCase):
     def setUp(self):
