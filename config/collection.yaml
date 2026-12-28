@@ -1,0 +1,17 @@
+# 실제 출처 등록부용 수집 설정. 항목 설명: docs/collection-pipeline.md
+#
+# 등록부의 모든 출처가 비활성 상태라서 지금 실행하면 아무 곳에도 요청하지 않습니다.
+# 이용 조건을 확인하고 등록부에서 활성화한 출처의 설정만 sources 에 추가하세요.
+sources_file: "sources.yaml"
+database: "../var/collection.sqlite3"
+
+http:
+  user_agent: "van-article-publishing-system/0.1"
+  min_interval_seconds: 5
+retry:
+  max_attempts: 3
+  backoff_seconds: 2
+
+sources: {}
+
+# stories 는 편집 측이 묶기·후속 보도 기준을 확정한 뒤 추가합니다. 없으면 후보를 만들지 않습니다.

@@ -1,0 +1,12 @@
+# 기사 후보 규칙(#7)이 요구하는 사실을 사람이 확인해 적었다고 가정한 예시값입니다.
+# 여기에 없는 기사는 값을 추측하지 않고 "추가 확인 필요"로 표시합니다.
+"http://wire.test/bus":
+  mentions_korea: true
+  simultaneous_media_count: 1
+  is_core_media: false
+  is_advertising: false
+"http://wire.test/ad":
+  mentions_korea: false
+  simultaneous_media_count: 1
+  is_core_media: false
+  is_advertising: true

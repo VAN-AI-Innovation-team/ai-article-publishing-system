@@ -1,0 +1,48 @@
+# [샘플] 금칙·미확인·단정 표현. 편집부가 확정한 목록이 아니라 동작 확인용 예시.
+# severity: info(표시만) / needs_review(확인 필요) / error(발행 차단)
+confirmed: false
+expressions:
+  - id: sample-shock
+    kind: banned
+    text: 충격
+    severity: error
+    message: "[샘플] 자극적 표현"
+    suggestion: 사실만 서술
+    exceptions: [충격파, 충격 흡수, 충격흡수]
+  - id: sample-jackpot
+    kind: banned
+    text: 대박
+    severity: error
+    message: "[샘플] 속어"
+    suggestion: 구체적인 실적·수치로 바꾸기
+    exceptions: [대박람회]
+  - id: sample-reportedly
+    kind: unverified
+    regex: '알려졌다|전해졌다|알려진다|전해진다'
+    severity: needs_review
+    message: "[샘플] 전언 표현. 출처 확인 필요"
+    suggestion: 누가 밝혔는지 명시
+  - id: sample-seems
+    kind: unverified
+    regex: '것으로 (?:보인다|보여|추정된다|관측된다)|소문|라는 후문'
+    severity: needs_review
+    message: "[샘플] 추정 표현. 근거 확인 필요"
+    suggestion: 추정의 주체와 근거 명시
+  - id: sample-anonymous
+    kind: unverified
+    regex: '(?:업계|복수의|익명을 요구한|한)\s?관계자'
+    severity: needs_review
+    message: "[샘플] 익명 출처"
+    suggestion: 출처 공개 가능 여부 확인
+  - id: sample-certain
+    kind: assertive
+    regex: '(?<![가-힣])(?:반드시|확실히|틀림없이|명백히|의심의 여지가? 없)'
+    severity: needs_review
+    message: "[샘플] 단정 표현"
+    suggestion: 근거가 있는지 확인
+  - id: sample-superlative
+    kind: assertive
+    regex: '(?:세계|국내|업계|아시아)\s?(?:최초|최고|최대|유일|1위)'
+    severity: needs_review
+    message: "[샘플] 최상급 표현. 객관적 근거 필요"
+    suggestion: 조사 기관·기준 시점 명시

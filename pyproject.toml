@@ -9,5 +9,17 @@ description = "Source registry and validation for VAN's AI article publishing sy
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6.0,<7.0", "defusedxml>=0.7.1,<0.8"]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0"
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"van_article_publishing_system.web" = ["*.css"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "issue11_editorial_review/tests"]
+pythonpath = [".", "issue11_editorial_review"]

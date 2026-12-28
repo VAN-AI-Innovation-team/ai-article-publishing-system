@@ -1,0 +1,474 @@
+"""Issue #21: compare a draft with the source text, sentence by sentence.
+
+Rules of this module
+* It only receives the draft, the source and word lists; it does not know which
+  provider wrote the draft.
+* A sentence is ``normal`` only if it repeats a cited source sentence or passes
+  every check. Whatever cannot be confirmed is ``needs_review``; a contradiction
+  is ``error``. ``normal`` means "no mismatch found", not "true".
+"""
+from __future__ import annotations
+
+import difflib
+import re
+
+from .config import Lexicon
+from .extract import (
+    HANGUL, JOSA, OBJECT, SUBJECT, TARGET, Token, figures, is_korean, organisations, people,
+    quotes, sentences, squash, unbalanced_quotes, words,
+)
+from .models import FIELDS, Claim, Draft, Finding, Report, SourceDocument
+from .names import NameDictionary
+
+FIELD_LABELS = {"title": "제목", "lead": "리드", "body": "본문", "summary": "요약"}
+MAX_CITED_SPANS = 5
+_MARKUP = re.compile(r"https?://|www\.|<\s*/?\s*[A-Za-z!]|\]\(|javascript:", re.I)
+_HIDDEN = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\x00-\x08\x0b-\x1f\x7f]")
+_NEGATION = re.compile(r"않|못하|못했|못한|없|아니|(?<![가-힣])안\s")
+# Verb endings only. A bare "는" is not enough: it is also the particle of a name.
+_PREDICATE = re.compile(r"(?:다|다고|[하되있없받]는|한|된|할|될|해|돼|해서|[하되]며|[하되했됐]고|[하되]면|[하되]지|함|됨)$")
+
+_PAST = re.compile(r"[했됐었았였렸졌쳤갔왔났섰웠혔겼꼈뒀냈]")
+_ADNOMINAL_PAST = re.compile(r"[한된던난운]$")
+# Openings that only make sense right after the sentence they refer to
+REFERS_BACK = re.compile(r"(?:그는|그가|그의|그녀[는가의]|그들[은이의]|이들[은이의]|이는|이에|이를|이로써|"
+                         r"이 (?:회사|사업|제품|기관|단체|업체|사건|사고)|해당)(?=[\s,가-힣])")
+
+
+# Everything the word and figure checks can read, plus neutral punctuation. Any other
+# character (漢字, ①, ▲, ?, emoji) is invisible to them and must come from the source.
+_UNREAD = re.compile(rf"[^{HANGUL}A-Za-z0-9\s.,·&%'\"“”‘’()\[\]:;~…/-]")
+_SIGNED = re.compile(rf"(?<![{HANGUL}A-Za-z0-9])([-−–+▲△▼▽])\s?(\d[\d,.]*\d|\d)")
+
+
+def _signed(text: str) -> set[tuple[str, str]]:
+    return {("-" if sign in "−–" else sign, number) for sign, number in _SIGNED.findall(text)}
+
+
+def injection_matches(text: str, lexicon: Lexicon) -> list[re.Match]:
+    return [m for p in lexicon.injection for m in re.finditer(p, text, re.I)]
+
+
+def verify_draft(draft: Draft, document: SourceDocument, lexicon: Lexicon,
+                 names: NameDictionary) -> Report:
+    findings: list[Finding] = []
+    for warning in document.warnings:
+        findings.append(Finding("source_incomplete", "needs_review", warning))
+    if not document.body.strip():
+        findings.append(Finding("source_empty", "needs_review", "원문 본문이 없어 대조할 수 없습니다."))
+    for part in ("title", "body"):
+        text = document.part(part)
+        hits = [m.start() for m in injection_matches(text, lexicon)]
+        for a, b in sentences(text) if hits else ():
+            if not any(a <= h < b for h in hits):
+                continue
+            findings.append(Finding(
+                "prompt_injection_suspected", "needs_review",
+                "원문에 지시문으로 의심되는 문장이 있습니다. 원문과 초안을 직접 확인하세요.",
+                text=text[a:b], evidence=text[a:b]))
+    for field in FIELDS:
+        if not draft.text(field).strip():
+            findings.append(Finding("missing_field", "needs_review",
+                                    f"{FIELD_LABELS[field]}이(가) 비어 있습니다.", field=field))
+    checker = _Checker(document, lexicon, names, draft)
+    for index, claim in enumerate(draft.claims):
+        findings += checker.check(index, claim)
+    return Report(tuple(findings), len(draft.claims))
+
+
+class _Checker:
+    def __init__(self, document: SourceDocument, lexicon: Lexicon, names: NameDictionary,
+                 draft: Draft):
+        self.document, self.lexicon, self.names, self.draft = document, lexicon, names, draft
+        self.org_names = names.names("organisation")
+        raw = f"{document.title}\n{document.body}"
+        normalized = names.normalize(raw)[0]
+        self.whole = raw if raw == normalized else f"{raw}\n{normalized}"
+        self.people = people(self.whole, lexicon)
+        self.figures = figures(raw)
+        self.quotes = [q for q in quotes(raw) if q.value == ("double",)]
+        self.source_sentences = [raw[a:b] for a, b in sentences(raw)]
+        self.body_sentences = [document.body[a:b] for a, b in sentences(document.body)]
+
+    # -- one sentence ----------------------------------------------------------
+
+    def check(self, index: int, claim: Claim) -> list[Finding]:
+        base = self.draft.offset(index)
+        found: list[Finding] = []
+
+        def add(code, severity, message, token: Token | None = None, evidence="", suggestion=""):
+            start, end = (token.start, token.end) if token else (0, len(claim.text))
+            found.append(Finding(code, severity, message, claim.field, index, base + start,
+                                 base + end, claim.text[start:end], evidence, suggestion))
+
+        cited = [s for s in claim.spans if s.valid_for(self.document)]
+        if claim.unknown_sources or len(cited) != len(claim.spans):
+            add("invalid_citation", "needs_review", "원문에 없는 근거를 인용했습니다: "
+                + (", ".join(claim.unknown_sources) or "위치 불일치"))
+        if not cited:
+            add("no_citation", "needs_review", "연결된 원문 근거가 없습니다.")
+        if len(cited) > MAX_CITED_SPANS:
+            add("too_many_citations", "needs_review",
+                f"근거 문장이 {MAX_CITED_SPANS}개를 넘어 대조 결과를 신뢰하기 어렵습니다.")
+        if _MARKUP.search(claim.text) or _HIDDEN.search(claim.text):
+            add("markup_or_link", "needs_review", "링크·태그·숨은 문자가 포함되어 있습니다.")
+        if not is_korean(claim.text):
+            add("not_korean", "needs_review", "한국어 문장이 아닙니다. 번역이 필요합니다.")
+        if any(injection_matches(t, self.lexicon) for t in (claim.text, *(s.text for s in cited))):
+            add("instruction_in_draft", "needs_review", "지시문으로 의심되는 문장을 근거로 사용했습니다.")
+        if unbalanced_quotes(claim.text):
+            add("unbalanced_quote", "needs_review", "따옴표의 짝이 맞지 않아 인용문을 확인할 수 없습니다.")
+        for match in self.names.find(claim.text, self.names.ambiguous):
+            add("ambiguous_name", "needs_review", "표기 사전에서 둘 이상을 가리키는 이름입니다: "
+                + ", ".join(self.names.ambiguous[match["name"]]),
+                Token("name", *match.span("name"), match["name"]))
+
+        if REFERS_BACK.match(claim.text) and not self._follows_context(index, claim):
+            add("context_lost", "needs_review",
+                "앞 문장을 가리키는 표현으로 시작하지만 원문의 앞 문장이 바로 앞에 없습니다.")
+
+        texts = [s.text for s in cited]
+        variants = texts + [n for t in texts if (n := self.names.normalize(t)[0]) != t]
+        if squash(claim.text) in map(squash, variants):
+            return found  # repeats the cited sentence, up to spacing and standard names
+
+        foreign = is_korean(claim.text) and bool(texts) and not is_korean(" ".join(texts))
+        cited_text = "\n".join(variants)
+        self._figures(claim, cited_text, add)
+        self._names(claim, cited_text, foreign, add)
+        self._quotes(index, claim, cited_text, foreign, add)
+        if foreign:
+            add("cross_language", "needs_review",
+                "원문과 언어가 달라 문장 의미를 자동으로 대조할 수 없습니다.", evidence=" ".join(texts))
+        elif texts:
+            self._wording(claim, variants, add)
+            if len(texts) > 1:
+                self._single_source(claim, texts, add)
+        return found
+
+    def _follows_context(self, index: int, claim: Claim) -> bool:
+        flow = [c for c in self.draft.claims[:index]
+                if c.field == claim.field or (claim.field == "body" and c.field == "lead")]
+        first = next((s.text for s in claim.spans if s.text in self.body_sentences), None)
+        if not flow or first is None:
+            return False
+        at = self.body_sentences.index(first)
+        return at > 0 and any(s.text == self.body_sentences[at - 1] for s in flow[-1].spans)
+
+    # -- numbers, dates, times -----------------------------------------------------
+
+    def _figures(self, claim: Claim, cited: str, add) -> None:
+        source = figures(cited)
+        for token in figures(claim.text):
+            severity, code, message, match = _compare_figure(token, source)
+            if severity == "error":
+                elsewhere = _compare_figure(token, self.figures)
+                if elsewhere[0] != "error":
+                    severity, code, match = "needs_review", "figure_outside_citation", elsewhere[3]
+                    message = "원문에는 있으나 연결된 근거 문장에는 없습니다."
+            if severity != "normal":
+                add(code, severity, f"{message} (초안: {token.text})", token,
+                    evidence=match.text if match else "")
+
+    # -- people and organisations -------------------------------------------------------
+
+    def _names(self, claim: Claim, cited: str, foreign: bool, add) -> None:
+        missing = "needs_review" if foreign else "error"
+        known = {p.value[0] for p in self.people}
+        for token in people(claim.text, self.lexicon):
+            name, title = token.value
+            if len(name) == 1:
+                if not any(p.value[0][0] == name and _same_title(p.value[1], title)
+                           for p in self.people):
+                    add("person_unconfirmed", "needs_review",
+                        f"원문에서 '{name} {title}'에 해당하는 인물을 찾지 못했습니다.", token)
+                continue
+            # "김가" must not match "김가나" just because 나 can be a particle.
+            if name not in known and (self._part_of_name(name) or not self._mentions(self.whole, name)):
+                close = difflib.get_close_matches(name, sorted(known), 1, 0.5)
+                add("person_not_in_source", missing, f"원문에 없는 인명입니다: {name}", token,
+                    evidence=close[0] if close else "")
+                continue
+            titles = {p.value[1] for p in self.people if p.value[0] == name}
+            if titles and not any(_same_title(t, title) for t in titles):
+                add("title_mismatch", "error",
+                    f"원문의 직함과 다릅니다: {name} {title}", token,
+                    evidence=", ".join(f"{name} {t}" for t in sorted(titles)))
+            elif not self._mentions(cited, name):
+                add("name_outside_citation", "needs_review",
+                    f"연결된 근거 문장에 없는 인명입니다: {name}", token)
+        for token in organisations(claim.text, self.lexicon, self.org_names):
+            forms = {token.text}
+            for entry in self.names.lookup(token.text):
+                forms |= {entry.canonical, *entry.aliases}
+            if not any(self._mentions(self.whole, f) for f in forms):
+                add("org_not_in_source", missing, f"원문에 없는 기관명입니다: {token.text}", token)
+            elif not any(self._mentions(cited, f) for f in forms):
+                add("name_outside_citation", "needs_review",
+                    f"연결된 근거 문장에 없는 기관명입니다: {token.text}", token)
+
+    def _part_of_name(self, text: str) -> bool:
+        return len(text) > 1 and any(p.value[0] != text and p.value[0].startswith(text)
+                                     for p in self.people)
+
+    def _mentions(self, text: str, name: str) -> bool:
+        """Whole-name match: "김가" is not found in "김가나"."""
+        after = "|".join((*JOSA, "측", *map(re.escape, self.lexicon.titles)))
+        return bool(re.search(rf"(?<![{HANGUL}A-Za-z0-9]){re.escape(name)}"
+                              rf"(?:(?:{after})(?![A-Za-z0-9])|(?![{HANGUL}A-Za-z0-9]))", text, re.I))
+
+    # -- quotations -----------------------------------------------------------------------
+
+    def _quotes(self, index: int, claim: Claim, cited: str, foreign: bool, add) -> None:
+        plain = squash(cited)
+        for quote in quotes(claim.text):
+            wanted = _quote_key(quote.text)
+            if quote.value == ("single",):
+                if wanted not in plain:
+                    add("emphasis_not_in_source", "needs_review",
+                        "작은따옴표 안의 표현이 근거 문장에 없습니다.", quote)
+                continue
+            exact = [q for q in self.quotes if _quote_key(q.text) == wanted]
+            if exact:
+                if wanted not in plain:
+                    add("quote_outside_citation", "needs_review",
+                        "인용문이 연결된 근거 문장 밖에 있습니다.", quote, exact[0].text)
+                self._speaker(index, claim, quote, wanted, add)
+                continue
+            partial = [q for q in self.quotes if wanted and wanted in _quote_key(q.text)]
+            if partial:
+                add("quote_shortened", "needs_review",
+                    "인용문 일부만 사용했습니다. 뜻이 달라지지 않는지 확인하세요.", quote, partial[0].text)
+                self._speaker(index, claim, quote, wanted, add)
+            elif wanted and wanted in squash(self.whole):
+                add("quote_not_quoted", "needs_review",
+                    "원문에서는 직접 인용이 아닌 문장을 인용문으로 바꿨습니다.", quote)
+            else:
+                close = max(self.quotes, default=None, key=lambda q: difflib.SequenceMatcher(
+                    None, _quote_key(q.text), wanted).ratio())
+                add("quote_altered", "needs_review" if foreign else "error",
+                    "원문의 인용문과 일치하지 않습니다.", quote, close.text if close else "")
+
+    def _speaker(self, index: int, claim: Claim, quote: Token, wanted: str, add) -> None:
+        before = [c.text for c in self.draft.claims[:index] if c.field == claim.field]
+        said, _ = self._find_speaker([*before, claim.text], len(before), quote.start)
+        if said is None:
+            return
+        for i, sentence in enumerate(self.source_sentences):
+            match = next((q for q in quotes(sentence) if wanted in _quote_key(q.text)), None)
+            if match is None:
+                continue
+            real, inferred = self._find_speaker(self.source_sentences, i, match.start)
+            if real is None:
+                add("speaker_unconfirmed", "needs_review",
+                    f"원문에서 이 발언을 한 사람을 확인하지 못했습니다 (초안: {said}).", quote, sentence)
+            elif not (real == said or 1 in (len(real), len(said)) and real[0] == said[0]):
+                add("speaker_mismatch", "needs_review" if inferred else "error",
+                    f"발언자가 다릅니다. 초안: {said}, 원문: {real}", quote, sentence)
+            return
+
+    def _find_speaker(self, texts: list[str], i: int, position: int) -> tuple[str | None, bool]:
+        """Nearest titled person acting as subject; earlier sentences count as inferred."""
+        inside = [(q.start, q.end) for q in quotes(texts[i])]
+        found = [p for p in people(texts[i], self.lexicon)
+                 if not any(a <= p.start < b for a, b in inside)]
+        subjects = [p for p in found if _is_subject(p.josa)] or found
+        if subjects:
+            earlier = [p for p in subjects if p.start < position]
+            return (earlier[-1] if earlier else subjects[0]).value[0], False
+        for text in reversed(texts[max(0, i - 2):i]):
+            if earlier := [p for p in people(text, self.lexicon) if _is_subject(p.josa)]:
+                return earlier[-1].value[0], True
+        return None, True
+
+    # -- wording: unsupported words, roles, polarity, hedges ------------------------------------
+
+    def _wording(self, claim: Claim, cited: list[str], add) -> None:
+        text, joined = claim.text, "\n".join(cited)
+        source_words = words(joined)
+        whole = [(stem + josa).casefold() for stem, josa, _, _ in source_words]
+        ignore = self.lexicon.function_words
+        claim_words = [w for w in words(text)
+                       if w[0].casefold() not in ignore and w[0] + w[1] not in ignore]
+        novel = [w for w in claim_words if not _supported(w[0].casefold(), w[1], whole)
+                 or self._part_of_name(w[0]) and w[0].casefold() not in whole]
+        if novel:
+            add("unsupported_content", "needs_review",
+                "근거 문장에서 확인되지 않는 표현: " + ", ".join(w[0] for w in novel),
+                Token("word", novel[0][2], novel[-1][3], ""), joined)
+
+        # "10억원에서 20억원으로" must not become "20억원에서 10억원으로".
+        order = [t.value[:2] for t in figures(joined) if t.kind == "number"]
+        places = [order.index(t.value[:2]) for t in figures(text)
+                  if t.kind == "number" and t.value[:2] in order]
+        if places != sorted(places):
+            add("figure_order_changed", "needs_review",
+                "수치의 순서가 근거 문장과 다릅니다. 기준값과 결과값이 바뀌지 않았는지 확인하세요.",
+                evidence=joined)
+
+        if unread := [c for c in dict.fromkeys(_UNREAD.findall(text)) if c not in joined]:
+            add("unreadable_character", "needs_review",
+                "원문에 없고 자동으로 대조할 수 없는 문자·기호입니다: " + " ".join(unread), evidence=joined)
+        # "-5%" for "5%", or "5%" for "▲5%"
+        used, real = _signed(text), _signed(joined)
+        plain = {t.text for t in figures(text) if t.kind == "number"}
+        if used - real or any(re.search(rf"(?<!\d){re.escape(n)}(?!\d)", t)
+                              for _, n in real - used for t in plain):
+            add("sign_changed", "needs_review", "수치 앞의 부호(+, -, ▲ 등)가 근거 문장과 다릅니다.",
+                evidence=joined)
+
+        roles: dict[str, set[str]] = {}
+        for stem, role in self._roles(joined):
+            roles.setdefault(stem, set()).add(role)
+        for stem, role in dict.fromkeys(self._roles(text)):
+            if stem in roles and role not in roles[stem]:
+                add("role_changed", "needs_review",
+                    f"'{stem}'의 역할(주체·대상)이 근거 문장과 다릅니다.", evidence=joined)
+
+        anchors = {a for t in figures(joined) if (a := self._anchor(joined, t.start))}
+        if len(anchors) > 1:
+            for token in figures(text):
+                if token.kind != "number":
+                    continue
+                owner = self._anchor(text, token.start)
+                real = {a for t in figures(joined) if t.kind == "number"
+                        and t.value[:2] == token.value[:2] and (a := self._anchor(joined, t.start))}
+                if owner and real and owner not in real:
+                    add("figure_owner_changed", "needs_review",
+                        f"수치 {token.text}의 주체가 근거 문장과 다릅니다. 초안: {owner}, "
+                        f"원문: {', '.join(sorted(real))}", token, joined)
+
+        for pair in self.lexicon.opposites:
+            for used, real in (pair, pair[::-1]):
+                if used in text and used not in joined and real in joined:
+                    add("meaning_reversed", "error",
+                        f"원문은 '{real}'인데 초안은 '{used}'입니다.", evidence=joined)
+        best = max(cited, key=lambda c: difflib.SequenceMatcher(None, c, text).ratio())
+        if bool(_NEGATION.search(text)) != bool(_NEGATION.search(best)):
+            add("negation_changed", "needs_review", "부정 표현의 유무가 근거 문장과 다릅니다.",
+                evidence=best)
+        if dropped := [h for h in self.lexicon.hedges if h in best and h not in text]:
+            add("hedge_dropped", "needs_review",
+                "근거 문장의 유보 표현이 빠졌습니다: " + ", ".join(dropped), evidence=best)
+
+    def _single_source(self, claim: Claim, texts: list[str], add) -> None:
+        """Merging sentences can give one person's words or figures to another."""
+        ignore = self.lexicon.function_words
+        needed = [w for w in words(claim.text) if w[0] not in ignore and w[0] + w[1] not in ignore]
+        for text in texts:
+            for variant in (text, self.names.normalize(text)[0]):
+                whole = [(a + b).casefold() for a, b, _, _ in words(variant)]
+                numbers = figures(variant)
+                if (all(_supported(w[0].casefold(), w[1], whole) for w in needed)
+                        and all(_compare_figure(t, numbers)[0] != "error" for t in figures(claim.text))):
+                    return
+        add("combined_sources", "needs_review",
+            "여러 근거 문장을 합친 문장입니다. 주체와 내용의 연결을 확인하세요.", evidence=" / ".join(texts))
+
+    def _roles(self, text: str) -> list[tuple[str, str]]:
+        found = [(p.value[0], p.josa) for p in people(text, self.lexicon)]
+        found += [(stem, josa) for stem, josa, _, _ in words(text)
+                  if stem not in self.lexicon.function_words]
+        return [(stem, role) for stem, josa in found if (role := _role(josa))]
+
+    def _anchor(self, text: str, position: int) -> str | None:
+        """The name or subject noun that a figure most likely belongs to."""
+        start = text.rfind("\n", 0, position) + 1
+        named = people(text, self.lexicon) + organisations(text, self.lexicon, self.org_names)
+        found = [(t.start, t.value[0]) for t in named]
+        found += [(a, stem) for stem, josa, a, _ in words(text)
+                  if josa in SUBJECT and stem not in self.lexicon.titles
+                  and not any(t.start <= a < t.end for t in named)]
+        return max((f for f in found if start <= f[0] < position), default=(0, None))[1]
+
+
+# --- helpers ---------------------------------------------------------------------------
+
+
+def _is_subject(josa: str) -> bool:
+    return josa in SUBJECT or josa in ("측은", "측이")
+
+
+def _role(josa: str) -> str | None:
+    if _is_subject(josa):
+        return "subject"
+    return "object" if josa in OBJECT else "target" if josa in TARGET else None
+
+
+def _same_title(a: str, b: str) -> bool:
+    return a.startswith(b) or b.startswith(a)  # 대표 / 대표이사, but not 부회장 / 회장
+
+
+def _quote_key(text: str) -> str:
+    return squash(text).strip(" .,")
+
+
+def _supported(stem: str, josa: str, source: list[str]) -> bool:
+    if stem.isascii():
+        return any(w == stem or w.startswith(stem) and not w[len(stem):].isascii() for w in source)
+    if any(stem in w for w in source):
+        return True
+    word = stem + josa  # verb endings such as "하는" look like particles
+    noun = re.sub(r"(?:이다|이며|이고|이라고|이었다|였다|입니다)$", "", word)  # 예정이다 / 예정이며
+    if noun != word and len(noun) >= 2 and any(noun in w for w in source):
+        return True
+    if len(word) >= 3 and _PREDICATE.search(word):  # 발표했다 / 발표한
+        past = bool(_PAST.search(word))
+        passive = bool(re.search("[받당]", word[2:]))  # 지원했다 / 지원받았다
+        return any(w[:2] == word[:2] and _PREDICATE.search(w)
+                   and passive == bool(re.search("[받당]", w[2:]))
+                   and (not past or _PAST.search(w) or _ADNOMINAL_PAST.search(w)) for w in source)
+    return False
+
+
+def _compare_figure(token: Token, source: list[Token]) -> tuple[str, str, str, Token | None]:
+    """Best outcome of comparing one draft figure with the source figures."""
+    same = [s for s in source if s.kind == token.kind]
+    outcome = ("error", f"{token.kind}_not_in_source", "원문에서 확인되지 않습니다.",
+               min(same, key=lambda s: abs(s.value[0] - token.value[0]), default=None)
+               if token.kind == "number" else (same[0] if same else None))
+    for other in same:
+        result = _RULES[token.kind](token.value, other.value)
+        if result == ("normal", "", ""):
+            return (*result, other)
+        if result and (outcome[0] == "error" and (result[0] != "error"
+                                                 or outcome[1].endswith("_not_in_source"))):
+            outcome = (*result, other)
+    return outcome
+
+
+_OK = ("normal", "", "")
+
+
+def _compare_number(a: tuple, b: tuple):
+    (value, unit, marks), (real, real_unit, real_marks) = a, b
+    if value == real:
+        if unit == real_unit:
+            return _OK if marks == real_marks else (
+                "needs_review", "qualifier_changed", "약·이상·미만 같은 한정 표현이 원문과 다릅니다.")
+        if not unit or not real_unit:
+            return "needs_review", "unit_unclear", "단위를 확인할 수 없습니다."
+        return "error", "unit_changed", "단위가 원문과 다릅니다."
+    if "~" in marks and unit == real_unit and real and abs(value - real) / abs(real) <= 0.05:
+        return "needs_review", "figure_rounded", "원문 수치를 어림값으로 바꿨습니다."
+    return None
+
+
+def _compare_date(a: tuple, b: tuple):
+    shared = [(x, y) for x, y in zip(a, b) if x is not None and y is not None]
+    if not shared or any(x != y for x, y in shared):
+        return None
+    if all(y is not None for x, y in zip(a, b) if x is not None):
+        return _OK
+    return "needs_review", "date_completed", "원문에 없는 연·월·일을 보충했습니다."
+
+
+def _compare_time(a: tuple, b: tuple):
+    if a[:2] == b[:2]:
+        return _OK
+    if a[1] == b[1] and a[0] % 12 == b[0] % 12 and not (a[2] and b[2]):
+        return "needs_review", "time_half_unclear", "오전·오후를 확인할 수 없습니다."
+    return None
+
+
+_RULES = {"number": _compare_number, "date": _compare_date, "time": _compare_time}

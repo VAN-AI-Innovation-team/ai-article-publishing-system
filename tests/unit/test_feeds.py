@@ -11,17 +11,17 @@ from unittest import mock
 
 import yaml
 
-from van_article_publishing_system import feeds
-from van_article_publishing_system.feeds import (
+from van_article_publishing_system.collection import feeds
+from van_article_publishing_system.collection.feeds import (
     FeedCollectionError,
     FeedErrorKind,
     collect_rss_feeds,
     fetch_url,
     parse_rss,
 )
-from van_article_publishing_system.sources import Source, load_source_registry
+from van_article_publishing_system.sources.registry import Source, load_source_registry
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 RSS_OK = b"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"
@@ -74,7 +74,7 @@ class RegistryFeedUrlTests(unittest.TestCase):
     def test_planned_sources_still_load_without_feed_url(self) -> None:
         registry = load_source_registry(PROJECT_ROOT / "config" / "sources.yaml")
         self.assertEqual(registry.issues, ())
-        self.assertEqual(len(registry.sources), 336)
+        self.assertEqual(len(registry.sources), 339)
 
     def test_feed_url_is_loaded(self) -> None:
         registry = self.load([self.entry()])

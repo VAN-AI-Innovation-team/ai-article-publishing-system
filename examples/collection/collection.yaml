@@ -1,0 +1,42 @@
+# 오프라인 예시. fixture_site 가 있으면 이 폴더 밖으로는 요청하지 않습니다.
+sources_file: "sources.yaml"
+database: "../../var/collection-example.sqlite3"
+fixture_site: "site"
+
+http:
+  min_interval_seconds: 0  # 로컬 예시라서 0. 실제 출처에는 쓰지 마세요.
+retry:
+  max_attempts: 3
+  backoff_seconds: 0
+
+sources:
+  EX-TIMES:
+    fulltext:
+      allowed: true
+      min_feed_body_chars: 100  # 예시값. 실제 기준은 편집·운영 담당자가 정합니다.
+      container: "div.article-body"
+      exclude: "p.reporter-box"
+  EX-AGENCY:
+    naive_utc_offset: "+09:00"
+    fulltext:
+      allowed: true
+    listing:
+      urls: ["http://agency.test/press/"]
+      item: "ul.board li"
+      link: "a.subject"
+      published: "span.date"
+      published_format: "%Y.%m.%d %H:%M"
+      link_pattern: "/press/\\d+\\.html$"
+      next_page: "a.next"
+      max_pages: 2
+
+# 전부 예시값입니다. 편집 측이 확정한 기준이 아닙니다.
+stories:
+  group_window_hours: 24
+  group_min_similarity: 0.6
+  group_min_shared_words: 3
+  follow_up_min_gap_hours: 24
+  follow_up_max_days: 14
+  follow_up_min_similarity: 0.4
+  follow_up_min_shared_words: 3
+  ignored_words: ["속보", "단독", "종합"]

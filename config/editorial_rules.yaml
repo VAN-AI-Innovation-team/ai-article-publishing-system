@@ -1,0 +1,25 @@
+# 기사 후보 판정 규칙 — 2차 기획안 6-1-1, 6-2-1
+# 설정 가이드: docs/article-candidate.md
+# confirmed: false 설정 시 전체 항목 추가 확인 처리
+confirmed: true
+rules:
+  - id: korea
+    field: mentions_korea
+    equals: true
+    decision: candidate
+    reason: 한국 관련 언급
+  - id: simultaneous
+    field: simultaneous_media_count
+    min: 2
+    decision: candidate
+    reason: 복수 매체 동시 보도
+  - id: daily_rank
+    field: core_media_daily_rank
+    max: 50
+    decision: candidate
+    reason: 핵심 매체 당일 조회수 상위권
+  - id: foreign_ad
+    field: foreign_advertising
+    equals: true
+    decision: excluded
+    reason: 외신 광고성 기사
