@@ -1,0 +1,63 @@
+"""Start the demo: ``uv run demo.py`` or ``python -m van_article_publishing_system.web``."""
+from __future__ import annotations
+
+import argparse
+import sys
+import webbrowser
+from pathlib import Path
+
+
+def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+    parser = argparse.ArgumentParser(description="기사 검수 데모")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--data", type=Path, default=Path(".demo-data"), help="데모 기록을 둘 폴더")
+    parser.add_argument("--reset", action="store_true", help="데모 기록을 지우고 처음부터 시작")
+    parser.add_argument("--no-open", action="store_true", help="브라우저를 자동으로 열지 않음")
+    args = parser.parse_args(argv)
+    try:
+        from van_article_publishing_system.web.desk import EditorDesk
+        from van_article_publishing_system.web.pipeline import build_pipeline
+        from van_article_publishing_system.web.server import DemoServer
+    except ModuleNotFoundError as exc:
+        if exc.name and exc.name.startswith("issue11"):
+            print("저장소 폴더 안에서 실행해 주세요: uv run demo.py")
+            return 1
+        raise
+
+    args.data.mkdir(parents=True, exist_ok=True)
+    database = args.data / "editor-demo.sqlite"
+    if args.reset:
+        try:
+            database.unlink(missing_ok=True)
+        except PermissionError:
+            print("데모가 이미 켜져 있습니다. 먼저 끄고 다시 해 주세요.")
+            return 1
+    desk = EditorDesk(database, build_pipeline())
+    desk.run_intake()
+    server = None
+    for port in ([args.port] if args.port == 0 else range(args.port, args.port + 10)):
+        try:
+            server = DemoServer(port, desk)
+            break
+        except OSError:
+            continue
+    if server is None:
+        print("쓸 수 있는 포트가 없습니다. --port 로 다른 번호를 지정해 주세요.")
+        return 1
+    print(f"기사 검수 데모: {server.url}\n끄려면 이 창에서 Ctrl+C를 누르세요.", flush=True)
+    if not args.no_open:
+        webbrowser.open(server.url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n데모를 껐습니다.")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

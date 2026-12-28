@@ -1,0 +1,325 @@
+"""HTML for the editor screen. Every value from outside goes through ``e``."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from html import escape
+from urllib.parse import quote
+
+from van_article_publishing_system.editorial.review_query import web_url
+from van_article_publishing_system.web.desk import DEMO_SECTIONS, OPEN, ROLES
+
+KST = timezone(timedelta(hours=9), "KST")
+
+STATES = {  # state -> (label, colour class)
+    "waiting": ("검수 대기", "wait"), "approved": ("승인됨", "ok"), "rejected": ("반려됨", "off"),
+    "sent": ("모의 CMS에 보냄", "ok"), "send_failed": ("전달 확인 필요", "bad"),
+}
+CHECKS = {"normal": ("대조 이상 없음", "ok"), "error": ("원문과 다름", "bad"),
+          "needs_review": ("확인 필요", "wait")}
+FACTS = {"normal": ("이상 없음", "ok"), "error": ("원문과 다름", "bad"), "needs_review": ("확인 필요", "wait")}
+EVENTS = {
+    "review_requested": "검수 목록에 들어옴", "edited": "초안 수정", "approved": "승인", "rejected": "반려",
+    "upload_attempt": "모의 CMS로 보내기 시작", "upload_succeeded": "모의 CMS에 초안으로 들어감",
+    "upload_failed": "모의 CMS로 보내지 못함", "upload_reconciled": "전달 결과를 사람이 확인함",
+    "sensitive_flagged": "민감 사안으로 표시", "processing_failed": "자동 처리 실패",
+    "review_overdue": "검수 대기 시간 초과",
+}
+ERRORS = {
+    "authentication": "CMS가 인증을 거절했습니다. 글은 들어가지 않았습니다.",
+    "request": "CMS가 요청 내용을 거절했습니다. 글은 들어가지 않았습니다.",
+    "response": "보냈지만 답을 받지 못했습니다. 글이 들어갔을 수도 있습니다.",
+    "unknown": "알 수 없는 오류입니다. 글이 들어갔는지 확인해야 합니다.",
+    "empty_source_text": "원문 본문이 비어 있어 초안을 만들지 않았습니다.",
+    "incomplete_draft": "초안에 빠진 항목이 있습니다.",
+    "verification": "원문 대조를 끝내지 못했습니다.", "unexpected": "예상하지 못한 오류입니다.",
+}
+NOTICES = {
+    "saved": "저장하고 원문과 다시 대조했습니다.", "checked": "원문과 다시 대조했습니다.",
+    "approved": "승인했습니다. 이제 모의 CMS로 보낼 수 있습니다.", "rejected": "반려했습니다.",
+    "sent": "모의 CMS에 초안으로 보냈습니다. 실제 사이트에는 올라가지 않았습니다.",
+    "flagged": "민감 사안으로 표시하고 모의 알림을 남겼습니다. 실제 알림은 나가지 않습니다.",
+    "reconciled": "전달 결과를 기록했습니다.", "role": "데모 역할을 바꿨습니다.",
+    "mode": "모의 CMS 상태를 바꿨습니다.", "intake": "새 기사를 확인했습니다. 실패한 기사는 ‘기록·실패’에 있습니다.",
+}
+MODES = {"ok": "정상으로 받기", "authentication": "인증 오류 내기", "no_response": "받고 나서 응답 끊기"}
+
+
+def e(value) -> str:
+    return escape("" if value is None else str(value), quote=True)
+
+
+def when(value: str | None) -> str:
+    if not value:
+        return "알 수 없음"
+    try:
+        moment = datetime.fromisoformat(value).astimezone(KST)
+    except ValueError:
+        return "알 수 없음"
+    return f'<time datetime="{e(value)}">{moment:%Y.%m.%d %H:%M}</time>'
+
+
+def span(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "1분 미만"
+    if minutes < 60:
+        return f"{minutes}분"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours // 24}일 {hours % 24}시간" if hours >= 24 else f"{hours}시간 {minutes}분"
+
+
+def chip(pair) -> str:
+    return f'<span class="chip {pair[1]}">{e(pair[0])}</span>'
+
+
+def link(article_id: str) -> str:
+    return "/article?id=" + quote(article_id, safe="")
+
+
+def paragraphs(text: str) -> str:
+    return "".join(f"<p>{e(p)}</p>" for p in text.split("\n") if p.strip())
+
+
+class Page:
+    """Request-specific values every screen needs."""
+    def __init__(self, role: str, token: str, path: str, pipeline, article_id: str = ""):
+        self.role, self.token, self.path, self.pipeline = role, token, path, pipeline
+        self.article_id = article_id
+
+    def hidden(self, **values) -> str:
+        return "".join(f'<input type="hidden" name="{e(k)}" value="{e(v)}">'
+                       for k, v in {"csrf": self.token, **values}.items())
+
+    def render(self, title: str, content: str, *, notice: str = "", error: str = "") -> str:
+        nav = "".join(
+            '<a href="{0}"{1}>{2}</a>'.format(href, ' aria-current="page"' if self.path == href else "", name)
+            for href, name in (("/", "검수 목록"), ("/cms", "모의 CMS"), ("/history", "기록·실패"), ("/metrics", "지표")))
+        roles = "".join(
+            f'<button name="role" value="{key}" aria-pressed="{"true" if key == self.role else "false"}">{e(name)}</button>'
+            for key, name in ROLES.items())
+        flash = f'<p class="flash" role="status">{e(notice)}</p>' if notice else ""
+        flash += f'<p class="flash bad" role="alert">{e(error)}</p>' if error else ""
+        return f"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{e(title)} · 기사 검수 데모</title><link rel="stylesheet" href="/style.css"></head>
+<body><a class="skip" href="#main">본문으로 건너뛰기</a>
+<header class="top"><div class="wrap bar"><a class="brand" href="/">기사 검수 <span>데모</span></a>
+<nav aria-label="주 메뉴">{nav}</nav>
+<form class="roles" method="post" action="/role">{self.hidden(back=self.path, id=self.article_id)}{roles}</form></div></header>
+<div class="demo"><div class="wrap">연습용 화면입니다. {e(self.pipeline.notice)} 실제 CMS와 연결되어 있지 않습니다.
+역할 버튼은 화면을 시험하기 위한 것이며 <strong>실제 로그인이나 권한 확인이 아닙니다.</strong></div></div>
+<main id="main" class="wrap">{flash}{content}</main>
+<footer class="wrap">초안 만든 방법: {e(self.pipeline.label)}</footer></body></html>"""
+
+
+# --- list ---
+
+TABS = (("waiting", "검수 대기"), ("approved", "승인됨"), ("send_failed", "전달 확인 필요"),
+        ("sent", "보냄"), ("rejected", "반려됨"), ("all", "전체"))
+
+
+def listing(page: Page, views: list[dict], tab: str) -> str:
+    counts = {key: sum(v["state"] == key for v in views) for key, _ in TABS}
+    counts["all"] = len(views)
+    tabs = "".join('<a href="/?tab={0}"{1}>{2} <b>{3}</b></a>'.format(
+        key, ' aria-current="true"' if key == tab else "", name, counts[key]) for key, name in TABS)
+    rows = ""
+    now = datetime.now(timezone.utc)
+    for v in views:
+        if tab != "all" and v["state"] != tab:
+            continue
+        article, item = v["article"], v["item"]
+        since = datetime.fromisoformat(v["events"][0]["occurred_at"])
+        waited = f'<span>대기 {span((now - since).total_seconds())}</span>' if article.status in OPEN else ""
+        rows += f"""<li><a href="{e(link(article.id))}"><span class="row-main"><strong>{e(article.title)}</strong>
+<span class="meta"><span>{e(item.source_name if item else "출처 없음")}</span><span>버전 {article.revision}</span>{waited}</span></span>
+<span class="row-side">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}</span></a></li>"""
+    body = f'<ul class="rows">{rows}</ul>' if rows else '<p class="empty">이 목록에는 기사가 없습니다.</p>'
+    return f"""<div class="head"><h1>검수 목록</h1>
+<form method="post" action="/intake">{page.hidden()}<button class="plain">새 기사 확인</button></form></div>
+<nav class="tabs" aria-label="상태별 보기">{tabs}</nav>{body}"""
+
+
+# --- article ---
+
+def _facts(v: dict) -> str:
+    order = {"error": 0, "needs_review": 1, "normal": 2}
+    pairs = sorted(zip(v["facts"], v["fact_statuses"]), key=lambda p: order[p[1]])
+    if not pairs:
+        return '<p class="empty">이 버전의 대조 결과가 없습니다.</p>'
+    return '<ul class="facts">' + "".join(
+        f'<li class="{FACTS[s][1]}"><div><strong>{e(f.claim)}</strong>{chip(FACTS[s])}</div>'
+        f'<p>{e(f.evidence) or "근거 문장이 없습니다."}</p></li>' for f, s in pairs) + "</ul>"
+
+
+def _source(v: dict) -> str:
+    item = v["item"]
+    if item is None:
+        return '<p class="empty">저장된 원문이 없습니다.</p>'
+    # Only http(s) addresses that passed validation become links.
+    if item.synthetic:
+        address = f"{e(item.original_url)} (가상 주소라 열리지 않습니다)"
+    elif web_url(item.original_url):
+        address = f'<a href="{e(item.original_url)}" target="_blank" rel="noopener noreferrer">{e(item.original_url)}</a>'
+    else:
+        address = e(item.original_url) or "알 수 없음"
+    return f"""<dl class="source"><dt>출처</dt><dd>{e(item.source_name) or "알 수 없음"}</dd>
+<dt>게시</dt><dd>{when(item.published_at)}</dd><dt>주소</dt><dd class="url">{address}</dd></dl>
+<h3>{e(item.title)}</h3><div class="text">{paragraphs(item.text)}</div>"""
+
+
+def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
+    article, metadata = v["article"], v["metadata"]
+    values = typed or {
+        "title": article.title, "lead": article.lead, "body": article.body, "summary": article.summary,
+        "category": metadata.category if metadata else "", "tags": ", ".join(metadata.tags) if metadata else ""}
+    if not editing:
+        reopen = ""
+        if not v["sent"] and not v["unresolved"]:
+            note = "고치면 승인이 풀립니다." if article.status == "approved" else "고치면 다시 검수 대기가 됩니다."
+            reopen = f'<p class="actions"><a class="button plain" href="{e(link(article.id))}&amp;edit=1">초안 고치기</a> <span>{note}</span></p>'
+        tags = e(values["tags"]) or "없음"
+        return f"""<dl class="read"><dt>제목</dt><dd class="big">{e(article.title)}</dd><dt>리드</dt><dd>{e(article.lead)}</dd>
+<dt>본문</dt><dd>{paragraphs(article.body)}</dd><dt>요약</dt><dd>{e(article.summary)}</dd>
+<dt>분류</dt><dd>{e(values["category"]) or "없음"}</dd><dt>태그</dt><dd>{tags}</dd></dl>{reopen}"""
+    options = '<option value="">고르세요</option>' + "".join(
+        f'<option{" selected" if name == values["category"] else ""}>{e(name)}</option>' for name in DEMO_SECTIONS)
+    return f"""<form id="draft" method="post" action="/save">{page.hidden(id=article.id, revision=article.revision)}
+<label for="title">제목</label><input id="title" name="title" value="{e(values["title"])}" required>
+<label for="lead">리드</label><textarea id="lead" name="lead" rows="3" required>
+{e(values["lead"])}</textarea>
+<label for="body">본문</label><textarea id="body" name="body" rows="13" required>
+{e(values["body"])}</textarea>
+<label for="summary">요약</label><textarea id="summary" name="summary" rows="4" required>
+{e(values["summary"])}</textarea>
+<div class="pair"><div><label for="category">분류</label><select id="category" name="category">{options}</select></div>
+<div><label for="tags">태그 <small>쉼표로 구분</small></label><input id="tags" name="tags" value="{e(values["tags"])}"></div></div>
+<p class="hint">분류는 연습용이며 실제 CMS의 분류가 아닙니다. 대표 이미지는 전달 규격이 정해지지 않아 아직 넣을 수 없습니다.</p>
+<p class="actions"><button>저장하고 원문과 대조</button></p></form>"""
+
+
+def _decision(page: Page, v: dict, editing: bool, reason: str) -> str:
+    article, receipt = v["article"], v["receipt"]
+    ids = page.hidden(id=article.id, revision=article.revision)
+    approver = page.role == "approver"
+    lock = "" if approver else '<p class="hint">이 단계는 승인자 역할에서 할 수 있습니다. 화면 위에서 데모 역할을 바꾸세요.</p>'
+    off = "" if approver else " disabled"
+    if v["sent"]:
+        return f'<p>모의 CMS에 <strong>초안</strong>으로 들어갔습니다. 공개된 글이 아닙니다.</p><p>모의 CMS 번호: <a href="/cms">{e(receipt["cms_article_id"])}</a></p>'
+    if v["unresolved"]:
+        cause = ERRORS.get(receipt["error_type"], "보내는 도중에 멈췄습니다. 글이 들어갔는지 확인해야 합니다.")
+        return f"""<p class="stop">{e(cause)}</p><p><a href="/cms">모의 CMS</a>에서 이 기사가 들어갔는지 본 뒤 결과를 남겨 주세요. 확인 전에는 다시 보낼 수 없습니다.</p>{lock}
+<form method="post" action="/reconcile" class="inline">{ids}<button name="found" value="no" class="plain"{off}>들어가지 않았음</button></form>
+<form method="post" action="/reconcile" class="inline">{ids}<label for="cms_id">들어갔다면 모의 CMS 번호</label>
+<input id="cms_id" name="cms_id" required{off}><button name="found" value="yes" class="plain"{off}>번호 기록</button></form>"""
+    if article.status == "rejected":
+        why = next((h.reason for h in reversed(v["history"]) if h.action == "reject"), "")
+        return f'<p>반려된 기사입니다. 초안을 고치면 다시 검수할 수 있습니다.</p><blockquote>{e(why)}</blockquote>'
+    if article.status == "approved" and not editing:
+        return f"""<p>승인이 끝났습니다. 모의 CMS에는 초안 상태로만 들어갑니다.</p>{lock}
+<form method="post" action="/send">{ids}<button{off}>모의 CMS에 초안으로 보내기</button></form>"""
+    if article.status == "approved":
+        return "<p>수정하는 중입니다. 저장하면 승인이 풀리고 새 버전을 다시 검수합니다.</p>"
+    blocked = bool(v["problems"])
+    listed = '<p class="stop">아직 승인할 수 없습니다.</p><ul class="problems">' + "".join(
+        f"<li>{e(p)}</li>" for p in v["problems"]) + "</ul>" if blocked else ""
+    # Both buttons also submit the draft form, so unsaved typing is noticed, not lost.
+    return f"""{listed}{lock}<p class="actions"><button form="draft" formaction="/approve"{" disabled" if blocked or not approver else ""}>이 버전 승인</button></p>
+<label for="reason">반려하는 이유</label><textarea id="reason" name="reason" form="draft" rows="2"{off}>
+{e(reason)}</textarea><p class="actions"><button class="danger" form="draft" formaction="/reject"{off}>반려</button></p>"""
+
+
+def _timeline(v: dict) -> str:
+    reasons = [h.reason for h in v["history"] if h.action == "reject"]
+    rows = ""
+    for event in v["events"]:
+        extra = ""
+        if event["event_type"] == "rejected" and reasons:
+            extra = f"<p>{e(reasons.pop(0))}</p>"
+        elif event["error_type"]:
+            extra = f"<p>{e(ERRORS.get(event['error_type'], event['error_type']))}</p>"
+        rows += f'<li>{when(event["occurred_at"])}<div><strong>{e(EVENTS[event["event_type"]])}</strong> <span>{e(event["actor_id"] or "자동")}</span>{extra}</div></li>'
+    return f'<ol class="timeline">{rows}</ol>'
+
+
+def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None = None,
+            edit: bool = False, reason: str = "") -> str:
+    a = v["article"]
+    editing = a.status in OPEN or ((edit or typed is not None) and not v["sent"] and not v["unresolved"])
+    kept = ""
+    if mine:
+        kept = '<section class="panel kept"><h2>저장하지 못한 내 입력</h2><p>필요한 부분을 아래 최신 초안에 옮겨 적으세요.</p><dl class="read">' + "".join(
+            f"<dt>{name}</dt><dd>{paragraphs(mine[key])}</dd>" for key, name in
+            (("title", "제목"), ("lead", "리드"), ("body", "본문"), ("summary", "요약"))) + "</dl></section>"
+    flagged = any(x["event_type"] == "sensitive_flagged" and x["evidence_ref"] == f"revision:{a.revision}" for x in v["events"])
+    recheck = f'<form method="post" action="/recheck">{page.hidden(id=a.id, revision=a.revision)}<button class="plain">다시 대조</button></form>' if a.status in OPEN else ""
+    flag = '<p class="hint">이 버전은 민감 사안으로 표시되어 있습니다.</p>' if flagged else f"""<form method="post" action="/flag">{page.hidden(id=a.id)}<button class="plain">민감 사안으로 표시</button></form>
+<p class="hint">무엇이 민감 사안인지는 편집팀 기준이 아직 없어 사람이 직접 표시합니다.</p>"""
+    return f"""<p class="back"><a href="/">← 검수 목록</a></p>
+<div class="head"><div><h1>{e(a.title)}</h1><p class="meta">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}<span>버전 {a.revision}</span></p></div>
+<p class="jump"><a href="#h-source">원문 ↓</a> <a href="#h-facts">대조 결과 ↓</a> <a href="#decision">결정 ↓</a></p></div>{kept}
+<div class="cols"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
+<div class="stack"><section class="panel" aria-labelledby="h-source"><h2 id="h-source">원문</h2>{_source(v)}</section>
+<section class="panel" aria-labelledby="h-facts"><div class="head"><h2 id="h-facts">사실 카드와 대조 결과</h2>{recheck}</div>
+<p class="hint">자동 대조는 숫자와 따옴표 인용이 원문에 있는지만 봅니다. 이름, 단위, 맥락은 사람이 직접 확인해야 합니다.</p>{_facts(v)}</section></div></div>
+<div class="cols"><section class="panel" id="decision" aria-labelledby="h-dec"><h2 id="h-dec">결정</h2>{_decision(page, v, editing, reason)}</section>
+<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2>{_timeline(v)}{flag}</section></div>"""
+
+
+# --- other screens ---
+
+def cms(page: Page, drafts: list[dict], mode: str) -> str:
+    buttons = "".join(f'<button name="mode" value="{k}" class="plain" aria-pressed="{"true" if k == mode else "false"}">{e(n)}</button>'
+                      for k, n in MODES.items())
+    rows = "".join(f"""<li class="panel"><div class="head"><h2>{e(d["payload"]["title"])}</h2>{chip(("초안", "wait"))}</div>
+<p class="meta"><span>{e(d["cms_article_id"])}</span><span>{when(d["received_at"])}</span></p><p>{e(d["payload"]["lead"])}</p>
+<details><summary>받은 내용 모두 보기</summary><dl class="read"><dt>본문</dt><dd>{paragraphs(d["payload"]["body"])}</dd>
+<dt>요약</dt><dd>{e(d["payload"]["summary"])}</dd><dt>분류 번호</dt><dd>{e(d["payload"]["sectionId"])} (연습용)</dd>
+<dt>태그</dt><dd>{e(", ".join(d["payload"]["tags"])) or "없음"}</dd>
+<dt>출처</dt><dd>{e(", ".join(s["name"] for s in d["payload"]["sources"]))}</dd></dl></details></li>""" for d in drafts)
+    return f"""<h1>모의 CMS</h1><p class="lede">보낸 기사가 초안으로 쌓이는 가짜 CMS입니다. 이 컴퓨터 안에만 저장됩니다.</p>
+<section class="panel"><h2>전달 실패 연습</h2><form class="choices" method="post" action="/cms-mode">{page.hidden()}{buttons}</form>
+<p class="hint">다음에 보내는 기사부터 적용됩니다. 데모를 다시 켜면 정상으로 돌아갑니다.</p></section>
+<h2 class="section">받은 초안 {len(drafts)}건</h2>{f'<ul class="cards">{rows}</ul>' if rows else '<p class="empty">아직 받은 초안이 없습니다.</p>'}"""
+
+
+def history(page: Page, failures: list[dict], events: list[dict], alerts: int, title_of, known) -> str:
+    def rows(items):
+        out = ""
+        for x in items:
+            name = e(title_of(x["article_id"]))
+            if known(x["article_id"]):
+                name = f'<a href="{e(link(x["article_id"]))}">{name}</a>'
+            cause = f'<p>{e(ERRORS.get(x["error_type"], x["error_type"]))}</p>' if x["error_type"] else ""
+            out += f'<li>{when(x["occurred_at"])}<div><strong>{e(EVENTS[x["event_type"]])}</strong> <span>{e(x["actor_id"] or "자동")}</span><p>{name}</p>{cause}</div></li>'
+        return f'<ol class="timeline">{out}</ol>' if out else '<p class="empty">기록이 없습니다.</p>'
+    return f"""<h1>기록·실패</h1><div class="cols"><section class="panel"><h2>실패 {len(failures)}건</h2>{rows(failures)}
+<p class="hint">모의 알림: 이번에 켠 뒤 {alerts}건. 실제 알림을 보낼 곳과 기준은 아직 정해지지 않았습니다.</p></section>
+<section class="panel"><h2>최근 처리 기록</h2>{rows(events)}</section></div>"""
+
+
+def metrics(page: Page, total: dict, articles: list[tuple[str, dict]]) -> str:
+    def pct(value):
+        return "자료 없음" if value is None else f"{value * 100:.0f}%"
+    durations = []
+    rows = ""
+    for title, m in articles:
+        took = None
+        if m["review_completed_at"]:
+            took = (datetime.fromisoformat(m["review_completed_at"]) - datetime.fromisoformat(m["created_at"])).total_seconds()
+            durations.append(took)
+        sent = any(r["state"] == "succeeded" for r in m["receipts"])
+        rows += f"""<tr><th scope="row"><a href="{e(link(m["article_id"]))}">{e(title)}</a></th><td data-label="검수 시간">{span(took) if took is not None else "진행 중"}</td>
+<td data-label="수정">{m["edits"]}회</td><td data-label="원문과 다름">{m["verification_errors"]}건</td><td data-label="모의 전달">{"보냄" if sent else "안 보냄"}</td><td data-label="조회수">자료 없음</td></tr>"""
+    average = span(sum(durations) / len(durations)) if durations else "자료 없음"
+    tiles = "".join(f"<div><dt>{name}</dt><dd>{value}</dd></div>" for name, value in (
+        ("들어온 기사", f'{total["articles"]}건'), ("평균 검수 시간", average), ("고친 기사 비율", pct(total["edit_rate"])),
+        ("승인 비율", pct(total["approval_rate"])), ("반려 비율", pct(total["rejection_rate"])),
+        ("원문과 다른 항목", f'{total["verification_errors"]}건'), ("모의 CMS에 보냄", f'{total["mock_drafts_uploaded"]}건'),
+        ("실제 공개·조회수", "연결 안 됨")))
+    return f"""<h1>지표</h1><p class="lede">이 데모에서 한 일만 셉니다. 승인·반려 비율은 결정 횟수로 계산합니다.</p><dl class="tiles">{tiles}</dl>
+<table><thead><tr><th>기사</th><th>검수 시간</th><th>수정</th><th>원문과 다름</th><th>모의 전달</th><th>조회수</th></tr></thead><tbody>{rows}</tbody></table>"""
+
+
+def message(title: str, text: str) -> str:
+    return f'<h1>{e(title)}</h1><p class="lede">{e(text)}</p><p><a href="/">검수 목록으로 가기</a></p>'

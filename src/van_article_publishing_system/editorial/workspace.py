@@ -154,3 +154,15 @@ class Workspace:
             self.audit.record(article_id, "approved" if decision == "approve" else "rejected",
                               actor_id=actor, evidence_ref=f"revision:{article.revision}")
             return article
+
+    def flag_sensitive(self, article_id: str, *, actor: str, role: str):
+        """An editor marks the current revision as sensitive; this raises an alert.
+
+        No automatic classification: the criteria are an editorial decision.
+        """
+        with self.lock:
+            article = self.review.get(article_id)
+            if not actor or role not in ("editor", "approver"):
+                raise EditorialError("Editor permission required")
+            self.audit.record(article_id, "sensitive_flagged", actor_id=actor,
+                              evidence_ref=f"revision:{article.revision}")
