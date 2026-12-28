@@ -1,0 +1,631 @@
+"""SQLite storage for collected items, checkpoints, errors and candidates.
+
+A local reference store. It holds article text, so the database file must stay
+out of version control.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Iterator
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+import hashlib
+import json
+import re
+import sqlite3
+
+from ..processing.normalization import NormalizedFeedItem
+from ..processing.story_candidates import (
+    FollowUpSuggestion, GroupSuggestion, StoryItem,
+)
+from ..sources.registry import Source
+from .errors import CollectionError, loggable_url
+from .handoff import CollectedItem
+
+SCHEMA_VERSION = 1
+_TRACKING = re.compile(r"^(utm_\w+|fbclid|gclid|igshid|mc_cid|mc_eid)$", re.I)
+
+_SCHEMA = """
+CREATE TABLE source_state (
+  source_id TEXT PRIMARY KEY,
+  last_checked_at TEXT, last_success_at TEXT, last_failure_at TEXT,
+  last_status TEXT, last_error_type TEXT, last_error_message TEXT,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  not_before TEXT
+);
+CREATE TABLE runs (
+  run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL
+);
+CREATE TABLE source_runs (
+  run_id INTEGER NOT NULL REFERENCES runs(run_id), source_id TEXT NOT NULL,
+  started_at TEXT NOT NULL, finished_at TEXT NOT NULL, status TEXT NOT NULL,
+  attempts INTEGER NOT NULL, new_items INTEGER NOT NULL, updated_items INTEGER NOT NULL,
+  duplicate_items INTEGER NOT NULL, invalid_items INTEGER NOT NULL,
+  error_type TEXT, error_message TEXT,
+  PRIMARY KEY (run_id, source_id)
+);
+CREATE TABLE errors (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL REFERENCES runs(run_id), source_id TEXT NOT NULL,
+  stage TEXT NOT NULL, item_id TEXT, url TEXT, attempt INTEGER NOT NULL,
+  error_type TEXT NOT NULL, message TEXT NOT NULL, will_retry INTEGER NOT NULL,
+  occurred_at TEXT NOT NULL
+);
+CREATE INDEX errors_by_source ON errors(source_id, id);
+CREATE TABLE items (
+  item_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, source_name TEXT NOT NULL,
+  source_type TEXT NOT NULL, dedup_key TEXT NOT NULL, canonical_url TEXT NOT NULL, guid TEXT NOT NULL,
+  title TEXT NOT NULL, original_url TEXT NOT NULL,
+  published_at TEXT, published_utc TEXT, published_raw TEXT NOT NULL,
+  author TEXT NOT NULL, summary TEXT NOT NULL,
+  body TEXT NOT NULL, body_origin TEXT NOT NULL, full_text_collected INTEGER NOT NULL,
+  filled_from_page TEXT NOT NULL DEFAULT '[]',
+  incoming_hash TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, last_seen_run INTEGER NOT NULL,
+  duplicate_count INTEGER NOT NULL DEFAULT 0,
+  fulltext_status TEXT NOT NULL, fulltext_cycles INTEGER NOT NULL DEFAULT 0,
+  fulltext_error TEXT, fulltext_message TEXT, fulltext_fetched_at TEXT, fulltext_not_before TEXT,
+  story_checked_at TEXT, story_note TEXT,
+  UNIQUE (source_id, dedup_key)
+);
+CREATE INDEX items_by_url ON items(source_id, canonical_url);
+CREATE INDEX items_by_time ON items(published_utc);
+CREATE TABLE item_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id TEXT NOT NULL REFERENCES items(item_id), replaced_at TEXT NOT NULL,
+  title TEXT NOT NULL, original_url TEXT NOT NULL, published_at TEXT, author TEXT NOT NULL,
+  summary TEXT NOT NULL, body TEXT NOT NULL, body_origin TEXT NOT NULL,
+  full_text_collected INTEGER NOT NULL
+);
+CREATE TABLE story_groups (
+  group_id TEXT PRIMARY KEY, status TEXT NOT NULL CHECK (status = 'candidate'),
+  created_at TEXT NOT NULL
+);
+CREATE TABLE story_group_items (
+  item_id TEXT PRIMARY KEY REFERENCES items(item_id),
+  group_id TEXT NOT NULL REFERENCES story_groups(group_id),
+  basis TEXT NOT NULL, added_at TEXT NOT NULL
+);
+CREATE INDEX group_items ON story_group_items(group_id);
+CREATE TABLE follow_ups (
+  item_id TEXT NOT NULL REFERENCES items(item_id),
+  earlier_item_id TEXT NOT NULL REFERENCES items(item_id),
+  group_id TEXT REFERENCES story_groups(group_id),
+  status TEXT NOT NULL CHECK (status = 'candidate'),
+  basis TEXT NOT NULL, created_at TEXT NOT NULL,
+  PRIMARY KEY (item_id, earlier_item_id)
+);
+"""
+
+
+class StorageError(RuntimeError):
+    """The database cannot be used."""
+
+
+class AlreadyRunningError(StorageError):
+    """Another collection cycle is using the same database."""
+
+
+@dataclass(slots=True)
+class ItemCounts:
+    new: int = 0
+    updated: int = 0
+    duplicate: int = 0
+    invalid: int = 0
+
+
+def canonical_url(url: str) -> str:
+    """Normalize a URL for duplicate checks. The original is stored separately."""
+
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.port and parts.port != {"http": 80, "https": 443}.get(parts.scheme):
+        host += f":{parts.port}"
+    query = parts.query
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if any(_TRACKING.match(name) for name, _ in pairs):
+        query = urlencode([(n, v) for n, v in pairs if not _TRACKING.match(n)])
+    return urlunsplit((parts.scheme.lower(), host, parts.path or "/", query, ""))
+
+
+@contextmanager
+def cycle_lock(database: str | Path) -> Iterator[None]:
+    """Allow one cycle per database. The lock ends with the process, even on a crash."""
+
+    path = Path(f"{database}.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=0, isolation_level=None)
+    try:
+        try:
+            connection.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            raise AlreadyRunningError("Another collection cycle is running.") from exc
+        yield
+    finally:
+        connection.close()
+
+
+class CollectionStore:
+    def __init__(self, path: str | Path) -> None:
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(path), timeout=10)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA foreign_keys = ON")
+        version = self._db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            self._db.executescript(f"BEGIN; {_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
+        elif version != SCHEMA_VERSION:
+            self._db.close()
+            raise StorageError(f"Database schema version {version} is not supported.")
+
+    def __enter__(self) -> CollectionStore:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._db.close()
+
+    def transaction(self) -> sqlite3.Connection:
+        """Commit everything inside the ``with`` block together, or nothing."""
+
+        return self._db
+
+    # -- runs and checkpoints ---------------------------------------------
+
+    def start_run(self, now: datetime) -> int:
+        """Open a run. A run left open by a crash is marked as interrupted."""
+
+        with self._db:
+            self._db.execute("UPDATE runs SET status='interrupted' WHERE status='running'")
+            return self._db.execute(
+                "INSERT INTO runs(started_at, status) VALUES (?, 'running')", (_utc(now),)
+            ).lastrowid
+
+    def finish_run(self, run_id: int, now: datetime, status: str) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE runs SET finished_at=?, status=? WHERE run_id=?", (_utc(now), status, run_id)
+            )
+
+    def next_check_at(self, source: Source) -> datetime | None:
+        """When the source is next due, or None when it was never checked."""
+
+        row = self.source_state(source.source_id)
+        if row is None or row["last_checked_at"] is None:
+            return None
+        due = datetime.fromisoformat(row["last_checked_at"]) + timedelta(
+            seconds=source.poll_interval_seconds or 0
+        )
+        if row["not_before"]:
+            due = max(due, datetime.fromisoformat(row["not_before"]))
+        return due
+
+    def finish_source(
+        self, run_id: int, source_id: str, *, started: datetime, now: datetime, status: str,
+        attempts: int, counts: ItemCounts, error: CollectionError | None = None,
+    ) -> None:
+        """Move the checkpoint. Call inside ``transaction()`` with the item writes."""
+
+        kind, message = (error.kind.value, error.message[:500]) if error else (None, None)
+        failed = status == "failed"
+        not_before = None
+        if error and error.retry_after:
+            not_before = _utc(now + timedelta(seconds=error.retry_after))
+        self._db.execute(
+            """INSERT INTO source_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (run_id, source_id, _utc(started), _utc(now), status, attempts, counts.new,
+             counts.updated, counts.duplicate, counts.invalid, kind, message),
+        )
+        self._db.execute("INSERT OR IGNORE INTO source_state(source_id) VALUES (?)", (source_id,))
+        self._db.execute(
+            """UPDATE source_state SET last_checked_at=:started, last_status=:status,
+                 not_before=:not_before,
+                 last_success_at=CASE WHEN :failed THEN last_success_at ELSE :now END,
+                 last_failure_at=CASE WHEN :failed THEN :now ELSE last_failure_at END,
+                 last_error_type=COALESCE(:kind, last_error_type),
+                 last_error_message=COALESCE(:message, last_error_message),
+                 consecutive_failures=CASE WHEN :failed THEN consecutive_failures + 1 ELSE 0 END
+               WHERE source_id=:source_id""",
+            {"started": _utc(started), "now": _utc(now), "status": status, "failed": failed,
+             "kind": kind, "message": message, "not_before": not_before, "source_id": source_id},
+        )
+
+    def postpone_source(self, source_id: str, until: datetime) -> None:
+        """Respect a server's Retry-After that arrived during full-text requests."""
+
+        with self._db:
+            self._db.execute(
+                "UPDATE source_state SET not_before=? WHERE source_id=?", (_utc(until), source_id)
+            )
+
+    def source_state(self, source_id: str) -> dict | None:
+        row = self._db.execute(
+            "SELECT * FROM source_state WHERE source_id=?", (source_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def source_states(self) -> list[dict]:
+        return self._rows("SELECT * FROM source_state ORDER BY source_id")
+
+    def runs(self, limit: int = 20) -> list[dict]:
+        return self._rows("SELECT * FROM runs ORDER BY run_id DESC LIMIT ?", limit)
+
+    def source_runs(self, run_id: int) -> list[dict]:
+        return self._rows("SELECT * FROM source_runs WHERE run_id=? ORDER BY rowid", run_id)
+
+    def log_error(
+        self, run_id: int, source_id: str, stage: str, error: CollectionError, *,
+        now: datetime, attempt: int = 1, will_retry: bool = False,
+        url: str | None = None, item_id: str | None = None,
+    ) -> None:
+        """Record a failure. URLs are stored without credentials or query strings."""
+
+        with self._db:
+            self._db.execute(
+                """INSERT INTO errors(run_id, source_id, stage, item_id, url, attempt, error_type,
+                     message, will_retry, occurred_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (run_id, source_id, stage, item_id, loggable_url(url), attempt, error.kind.value,
+                 error.message[:500], will_retry, _utc(now)),
+            )
+
+    def errors(self, source_id: str | None = None, limit: int = 50) -> list[dict]:
+        return self._rows(
+            "SELECT * FROM errors WHERE ? IS NULL OR source_id=? ORDER BY id DESC LIMIT ?",
+            source_id, source_id, limit,
+        )
+
+    # -- items ------------------------------------------------------------
+
+    def save_item(
+        self, run_id: int, source: Source, item: NormalizedFeedItem, *,
+        published: datetime | None, body_is_full: bool, fetch_page: bool, now: datetime,
+    ) -> str:
+        """Store one item and return ``new``, ``updated`` or ``duplicate``.
+
+        The source's own ID is the duplicate key when present, otherwise the
+        normalized URL. Call inside ``transaction()``.
+        """
+
+        url = canonical_url(item.original_url)
+        key = f"guid:{item.guid}" if item.guid else f"url:{url}"
+        incoming_hash = _digest(
+            item.title, item.original_url, _iso(published) or "", item.author, item.summary, item.body
+        )
+        existing = self._find(item, key, url)
+        if existing is None:
+            self._db.execute(
+                """INSERT INTO items(item_id, source_id, source_name, source_type, dedup_key,
+                     canonical_url, guid,
+                     title, original_url, published_at, published_utc, published_raw, author, summary,
+                     body, body_origin, full_text_collected, incoming_hash, first_seen_at,
+                     last_seen_at, last_seen_run, fulltext_status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (_digest(source.source_id, key)[:24], source.source_id, source.name,
+                 source.source_type, key, url,
+                 item.guid, item.title, item.original_url, _iso(published), _utc_or_none(published),
+                 item.published_at, item.author, item.summary, item.body,
+                 "feed" if item.body else "", body_is_full, incoming_hash, _utc(now), _utc(now),
+                 run_id, _initial_status(body_is_full, fetch_page)),
+            )
+            return "new"
+
+        item_id = existing["item_id"]
+        if existing["incoming_hash"] == incoming_hash:
+            self._db.execute(
+                """UPDATE items SET last_seen_at=?, last_seen_run=?, dedup_key=?, guid=?,
+                     duplicate_count=duplicate_count+1 WHERE item_id=?""",
+                (_utc(now), run_id, *_identity(existing, item, key), item_id),
+            )
+            if fetch_page and existing["fulltext_status"] == "not_allowed":
+                self._db.execute(
+                    "UPDATE items SET fulltext_status='pending' WHERE item_id=?", (item_id,)
+                )
+            return "duplicate"
+
+        self._keep_revision(item_id, now)
+        use_feed_body = bool(item.body) and (body_is_full or existing["body_origin"] != "page")
+        status = existing["fulltext_status"]
+        changed_article = existing["title"] != item.title or (
+            published is not None and _iso(published) != existing["published_at"]
+        )
+        if body_is_full:
+            status = "not_needed"
+        elif not item.body and existing["full_text_collected"] and not changed_article:
+            pass  # the feed dropped its body; the stored one is still right
+        elif fetch_page and (changed_article or status in {"not_allowed", "not_needed"}):
+            status = "pending"  # the page may have been corrected too
+        elif status == "not_needed":
+            status = "not_allowed"
+        restarted = status == "pending" and existing["fulltext_status"] != "pending"
+        self._db.execute(
+            """UPDATE items SET source_name=?, source_type=?, title=?, original_url=?, canonical_url=?, dedup_key=?,
+                 guid=?, published_at=COALESCE(?, published_at), published_utc=COALESCE(?, published_utc),
+                 published_raw=COALESCE(NULLIF(?, ''), published_raw),
+                 author=COALESCE(NULLIF(?, ''), author), summary=COALESCE(NULLIF(?, ''), summary),
+                 body=?, body_origin=?, full_text_collected=?, incoming_hash=?,
+                 last_seen_at=?, last_seen_run=?, duplicate_count=duplicate_count+1,
+                 fulltext_status=?, fulltext_cycles=CASE WHEN ? THEN 0 ELSE fulltext_cycles END,
+                 fulltext_not_before=CASE WHEN ? THEN NULL ELSE fulltext_not_before END,
+                 story_checked_at=CASE WHEN ? THEN NULL ELSE story_checked_at END
+               WHERE item_id=?""",
+            (source.name, source.source_type, item.title, item.original_url, url, *_identity(existing, item, key),
+             _iso(published), _utc_or_none(published), item.published_at, item.author, item.summary,
+             item.body if use_feed_body else existing["body"],
+             "feed" if use_feed_body else existing["body_origin"],
+             body_is_full if use_feed_body else existing["full_text_collected"],
+             incoming_hash, _utc(now), run_id, status, restarted, restarted, changed_article, item_id),
+        )
+        return "updated"
+
+    def _find(self, item: NormalizedFeedItem, key: str, url: str) -> sqlite3.Row | None:
+        row = self._db.execute(
+            "SELECT * FROM items WHERE source_id=? AND dedup_key=?", (item.source_id, key)
+        ).fetchone()
+        if row is None:
+            # The same article may arrive once with and once without its ID.
+            condition = "AND guid=''" if item.guid else ""
+            row = self._db.execute(
+                f"SELECT * FROM items WHERE source_id=? AND canonical_url=? {condition} "
+                "ORDER BY first_seen_at, item_id", (item.source_id, url),
+            ).fetchone()
+        return row
+
+    def _keep_revision(self, item_id: str, now: datetime) -> None:
+        self._db.execute(
+            """INSERT INTO item_revisions(item_id, replaced_at, title, original_url, published_at,
+                 author, summary, body, body_origin, full_text_collected)
+               SELECT item_id, ?, title, original_url, published_at, author, summary, body,
+                 body_origin, full_text_collected FROM items WHERE item_id=?""",
+            (_utc(now), item_id),
+        )
+
+    def item(self, item_id: str) -> dict | None:
+        row = self._db.execute("SELECT * FROM items WHERE item_id=?", (item_id,)).fetchone()
+        return dict(row) if row else None
+
+    def revisions(self, item_id: str) -> list[dict]:
+        return self._rows("SELECT * FROM item_revisions WHERE item_id=? ORDER BY id", item_id)
+
+    def duplicates(self) -> list[dict]:
+        """Items that arrived again after they were stored, with how often."""
+
+        return self._rows(
+            """SELECT item_id, source_id, title, original_url, duplicate_count, last_seen_at,
+                 last_seen_run FROM items WHERE duplicate_count > 0 ORDER BY source_id, item_id"""
+        )
+
+    def collected_items(self, *, full_text_only: bool = False) -> tuple[CollectedItem, ...]:
+        """Return items in the format shared with the drafting lane."""
+
+        rows = self._db.execute(
+            """SELECT * FROM items WHERE full_text_collected OR NOT ?
+               ORDER BY published_utc IS NULL, published_utc, item_id""", (full_text_only,)
+        )
+        return tuple(
+            CollectedItem(
+                item_id=row["item_id"], source_id=row["source_id"], source_name=row["source_name"],
+                original_url=row["original_url"], published_at=row["published_at"],
+                title=row["title"], body_text=row["body"],
+                full_text_collected=bool(row["full_text_collected"]),
+                body_origin=row["body_origin"], summary=row["summary"], author=row["author"],
+                published_raw=row["published_raw"], source_type=row["source_type"],
+                collected_at=row["fulltext_fetched_at"] or row["first_seen_at"],
+            )
+            for row in rows
+        )
+
+    # -- full text --------------------------------------------------------
+
+    def pending_fulltext(self, source_id: str, now: datetime, limit: int) -> list[dict]:
+        return self._rows(
+            """SELECT * FROM items WHERE source_id=? AND fulltext_status='pending'
+                 AND (fulltext_not_before IS NULL OR fulltext_not_before <= ?)
+               ORDER BY fulltext_cycles, published_utc DESC, item_id LIMIT ?""",
+            source_id, _utc(now), limit,
+        )
+
+    def save_fulltext(
+        self, item_id: str, body: str, *, published: datetime | None, published_raw: str,
+        author: str, now: datetime,
+    ) -> None:
+        """Store page text. Page metadata only fills values the feed did not give."""
+
+        with self._db:
+            row = self.item(item_id)
+            if row is None:
+                raise StorageError(f"Unknown item {item_id}")
+            filled = set(json.loads(row["filled_from_page"]))
+            if row["published_at"] is None and published is not None:
+                filled.add("published_at")
+            else:
+                published = None
+            if not row["author"] and author:
+                filled.add("author")
+            if row["body"] and row["body"] != body:
+                self._keep_revision(item_id, now)
+            self._db.execute(
+                """UPDATE items SET body=?, body_origin='page', full_text_collected=1,
+                     published_at=COALESCE(published_at, ?), published_utc=COALESCE(published_utc, ?),
+                     published_raw=CASE WHEN published_raw='' THEN ? ELSE published_raw END,
+                     author=CASE WHEN author='' THEN ? ELSE author END, filled_from_page=?,
+                     fulltext_status='collected', fulltext_error=NULL, fulltext_message=NULL,
+                     fulltext_cycles=fulltext_cycles+1, fulltext_fetched_at=?,
+                     story_checked_at=CASE WHEN ? THEN NULL ELSE story_checked_at END
+                   WHERE item_id=?""",
+                (body, _iso(published), _utc_or_none(published), published_raw if published else "",
+                 author, json.dumps(sorted(filled)), _utc(now), published is not None, item_id),
+            )
+
+    def fail_fulltext(
+        self, item_id: str, error: CollectionError, *, retry_at: datetime | None, now: datetime
+    ) -> None:
+        """Keep the feed data and record why the page text is missing."""
+
+        with self._db:
+            self._db.execute(
+                """UPDATE items SET fulltext_status=?, fulltext_error=?, fulltext_message=?,
+                     fulltext_cycles=fulltext_cycles+1, fulltext_not_before=? WHERE item_id=?""",
+                ("pending" if retry_at else "failed", error.kind.value, error.message[:500],
+                 _utc_or_none(retry_at), item_id),
+            )
+
+    def requeue_failed_fulltext(self, source_id: str) -> int:
+        """Try failed pages again, for example after correcting an extraction rule."""
+
+        with self._db:
+            return self._db.execute(
+                """UPDATE items SET fulltext_status='pending', fulltext_cycles=0,
+                     fulltext_not_before=NULL WHERE source_id=? AND fulltext_status='failed'""",
+                (source_id,),
+            ).rowcount
+
+    # -- story candidates -------------------------------------------------
+
+    def items_awaiting_story_check(self) -> list[StoryItem]:
+        return [_story_item(row) for row in self._db.execute(
+            """SELECT * FROM items WHERE story_checked_at IS NULL
+               ORDER BY published_utc IS NULL, published_utc, item_id"""
+        )]
+
+    def story_neighbours(
+        self, around: datetime, *, before: timedelta, after: timedelta
+    ) -> list[tuple[StoryItem, str | None]]:
+        """Items published near a time, each with its group ID."""
+
+        rows = self._db.execute(
+            """SELECT items.*, story_group_items.group_id AS group_id
+               FROM items LEFT JOIN story_group_items USING (item_id)
+               WHERE published_utc BETWEEN ? AND ? ORDER BY published_utc, item_id""",
+            (_utc(around - before), _utc(around + after)),
+        )
+        return [(_story_item(row), row["group_id"]) for row in rows]
+
+    def group_of(self, item_id: str) -> str | None:
+        row = self._db.execute(
+            "SELECT group_id FROM story_group_items WHERE item_id=?", (item_id,)
+        ).fetchone()
+        return row["group_id"] if row else None
+
+    def group_members(self, group_id: str) -> list[StoryItem]:
+        return [_story_item(row) for row in self._db.execute(
+            """SELECT items.* FROM items JOIN story_group_items USING (item_id)
+               WHERE group_id=? ORDER BY published_utc, item_id""", (group_id,)
+        )]
+
+    def save_group_suggestion(self, suggestion: GroupSuggestion, now: datetime) -> str:
+        group_id = suggestion.group_id
+        basis = json.dumps([_basis(match) for match in suggestion.matches], ensure_ascii=False)
+        if group_id is None:
+            group_id = "story-" + _digest(*sorted((suggestion.item_id, suggestion.partner_id or "")))[:16]
+            self._db.execute(
+                "INSERT INTO story_groups VALUES (?, 'candidate', ?)", (group_id, _utc(now))
+            )
+            self._db.execute(
+                "INSERT INTO story_group_items VALUES (?,?,?,?)",
+                (suggestion.partner_id, group_id, "[]", _utc(now)),
+            )
+        self._db.execute(
+            "INSERT INTO story_group_items VALUES (?,?,?,?)",
+            (suggestion.item_id, group_id, basis, _utc(now)),
+        )
+        return group_id
+
+    def save_follow_up(self, suggestion: FollowUpSuggestion, now: datetime) -> bool:
+        return self._db.execute(
+            "INSERT OR IGNORE INTO follow_ups VALUES (?,?,?,'candidate',?,?)",
+            (suggestion.item_id, suggestion.earlier_item_id, suggestion.group_id,
+             json.dumps(_basis(suggestion.match), ensure_ascii=False), _utc(now)),
+        ).rowcount == 1
+
+    def finish_story_check(self, item_id: str, note: str | None, now: datetime) -> None:
+        self._db.execute(
+            "UPDATE items SET story_checked_at=?, story_note=? WHERE item_id=?",
+            (_utc(now), note, item_id),
+        )
+
+    def story_groups(self) -> list[dict]:
+        """Candidate groups with each member's source, URL, time and matching basis."""
+
+        groups: dict[str, dict] = {}
+        for row in self._db.execute(
+            """SELECT g.group_id, g.status, g.created_at, m.basis, i.item_id, i.source_id,
+                 i.source_name, i.title, i.original_url, i.published_at
+               FROM story_groups g JOIN story_group_items m USING (group_id)
+               JOIN items i USING (item_id)
+               ORDER BY g.created_at, g.group_id, i.published_utc, i.item_id"""
+        ):
+            group = groups.setdefault(row["group_id"], {
+                "group_id": row["group_id"], "status": row["status"],
+                "created_at": row["created_at"], "items": [],
+            })
+            group["items"].append({
+                **{name: row[name] for name in (
+                    "item_id", "source_id", "source_name", "title", "original_url", "published_at")},
+                "basis": json.loads(row["basis"]),
+            })
+        return list(groups.values())
+
+    def follow_ups(self) -> list[dict]:
+        """Follow-up candidates, earlier and later report side by side in time order."""
+
+        rows = self._rows(
+            """SELECT f.status, f.group_id, f.basis,
+                 e.item_id AS earlier_item_id, e.title AS earlier_title, e.source_id AS earlier_source_id,
+                 e.original_url AS earlier_url, e.published_at AS earlier_published_at,
+                 i.item_id, i.title, i.source_id, i.original_url, i.published_at
+               FROM follow_ups f JOIN items i ON i.item_id=f.item_id
+               JOIN items e ON e.item_id=f.earlier_item_id
+               ORDER BY i.published_utc, i.item_id, e.published_utc"""
+        )
+        return [{**row, "basis": json.loads(row["basis"])} for row in rows]
+
+    def _rows(self, query: str, *values: object) -> list[dict]:
+        return [dict(row) for row in self._db.execute(query, values)]
+
+
+def _initial_status(body_is_full: bool, fetch_page: bool) -> str:
+    if body_is_full:
+        return "not_needed"
+    return "pending" if fetch_page else "not_allowed"
+
+
+def _identity(existing: sqlite3.Row, item: NormalizedFeedItem, key: str) -> tuple[str, str]:
+    """Keep a source ID once it is known."""
+
+    return (key, item.guid) if item.guid else (existing["dedup_key"], existing["guid"])
+
+
+def _story_item(row: sqlite3.Row) -> StoryItem:
+    published = datetime.fromisoformat(row["published_at"]) if row["published_at"] else None
+    return StoryItem(row["item_id"], row["source_id"], row["title"], published)
+
+
+def _basis(match) -> dict:  # noqa: ANN001
+    return {
+        "compared_with": match.item_id, "title_similarity": match.similarity,
+        "shared_words": list(match.shared_words), "hours_apart": match.hours_apart,
+    }
+
+
+def _digest(*values: str) -> str:
+    return hashlib.sha256("\0".join(values).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _utc(value: datetime) -> str:
+    # Fixed width, so text comparison in SQL follows time order.
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _utc_or_none(value: datetime | None) -> str | None:
+    return _utc(value) if value else None
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value else None
