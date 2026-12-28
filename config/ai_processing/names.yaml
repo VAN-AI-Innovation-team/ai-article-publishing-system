@@ -1,0 +1,13 @@
+# [샘플] 인명·기관명 표기 사전. 모두 가상의 이름이며 실제 사전은 편집부가 제공해야 함.
+# canonical: 표준 표기, aliases: 표준 표기로 바꿀 다른 표기(2자 이상)
+confirmed: false
+names:
+  - canonical: 예시전자
+    kind: organisation
+    aliases: [예시 전자, 예시전자㈜, Example Electronics]
+  - canonical: 가상산업진흥원
+    kind: organisation
+    aliases: [가상진흥원, 가상산업 진흥원]
+  - canonical: 존 샘플
+    kind: person
+    aliases: [존샘플, 잔 샘플, John Sample]

@@ -1,0 +1,29 @@
+# [샘플] 분야·유형 분류 기준. 분야 이름과 핵심어는 편집부 확정 전 예시.
+# 유형 두 가지는 PLAN.md의 1차 범위(외신 번안형, 보도자료 전환형)를 따름.
+confirmed: false
+title_weight: 3   # 제목에 나온 핵심어의 가중치
+min_score: 3      # 이보다 낮으면 분야 미정
+min_margin: 2     # 1위와 2위의 점수 차가 이보다 작으면 분야 미정
+categories:
+  - id: economy
+    label: 경제·산업
+    keywords: [매출, 영업이익, 투자, 수출, 공장, 반도체, 증시, 금리, 환율, 실적, 신제품, revenue, investment]
+  - id: politics
+    label: 정치·정책
+    keywords: [국회, 의원, 법안, 정당, 선거, 대통령, 장관, 정책, 개정안, parliament, election]
+  - id: society
+    label: 사회
+    keywords: [경찰, 검찰, 법원, 재판, 사고, 화재, 학교, 노동자, 피해자, police, court]
+  - id: tech
+    label: 과학·기술
+    keywords: [인공지능, AI, 연구팀, 논문, 우주, 로봇, 소프트웨어, 플랫폼, 기술, research]
+  - id: culture
+    label: 문화·스포츠
+    keywords: [영화, 공연, 전시, 음악, 드라마, 경기, 선수, 감독, 축제, film, concert]
+types:
+  - source_type: foreign_media
+    id: foreign_adaptation
+    label: 외신 번안형
+  - source_type: domestic_press_release
+    id: press_release
+    label: 보도자료 전환형

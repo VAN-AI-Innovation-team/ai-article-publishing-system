@@ -1,0 +1,154 @@
+"""Run the AI steps for one article: facts, class, guide, draft, names, checks."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+import json
+import logging
+
+from ..verification.checks import verify_draft
+from ..verification.config import Lexicon, load_lexicon
+from ..verification.expressions import ExpressionRules, check_expressions, load_expressions
+from ..verification.extract import is_korean
+from ..verification.models import FIELDS, Claim, Draft, Finding, Report, SourceDocument
+from ..verification.names import NameChange, NameDictionary, load_names
+from . import adapter
+from .classify import CategoryRules, Classification, classify, load_categories
+from .facts import FactSheet, extract_facts
+from .providers import DraftProvider, DraftRequest, ExtractiveProvider, ProviderError
+from .style import Style, StyleGuide, check_style, load_style_guide
+
+logger = logging.getLogger(__name__)
+MAX_OUTPUT_CHARS = 200_000
+MAX_SENTENCES = 100
+MAX_SENTENCE_CHARS = 1_000
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    lexicon: Lexicon
+    names: NameDictionary
+    expressions: ExpressionRules
+    categories: CategoryRules
+    styles: StyleGuide
+
+    @property
+    def unconfirmed(self) -> tuple[str, ...]:
+        """Config files still holding sample values, not editorial decisions."""
+        return tuple(n for n in ("lexicon", "names", "expressions", "categories", "styles")
+                     if not getattr(self, n).confirmed)
+
+
+def load_settings(directory: str | Path = "config/ai_processing") -> Settings:
+    base = Path(directory)
+    return Settings(load_lexicon(base / "lexicon.yaml"), load_names(base / "names.yaml"),
+                    load_expressions(base / "expressions.yaml"),
+                    load_categories(base / "categories.yaml"),
+                    load_style_guide(base / "styles.yaml"))
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessingResult:
+    document: SourceDocument
+    facts: FactSheet
+    classification: Classification
+    style: Style
+    draft: Draft | None
+    name_changes: tuple[tuple[str, NameChange], ...]
+    report: Report
+    provider: str
+    unconfirmed_config: tuple[str, ...]
+
+    @property
+    def status(self) -> str:
+        return self.report.status
+
+    def article_fields(self) -> dict[str, str]:
+        return adapter.article_fields(self.draft)
+
+    def evidence(self, revision: int = 1):
+        return adapter.evidence(self.document, self.draft, self.report, revision=revision)
+
+    def to_dict(self) -> dict:
+        """JSON-ready data for storage and the review screen."""
+        document = asdict(self.document)
+        document.pop("body")  # the collector owns the full text
+        return {
+            "status": self.status, "provider": self.provider,
+            "unconfirmed_config": list(self.unconfirmed_config),
+            "document": document, "article": self.article_fields(),
+            "claims": [asdict(c) | {"status": self.report.claim_status(i)}
+                       for i, c in enumerate(self.draft.claims if self.draft else ())],
+            "findings": [asdict(f) for f in self.report.findings],
+            "name_changes": [{"field": f, **asdict(c)} for f, c in self.name_changes],
+            "classification": self.classification.to_dict(), "style": self.style.to_dict(),
+            "facts": self.facts.to_dict(),
+        }
+
+
+def parse_output(raw: str, sheet: FactSheet) -> Draft:
+    """Strictly validate provider JSON; anything unexpected raises ProviderError.
+
+    Unknown sentence ids are kept on the claim so that the checker can report them.
+    """
+    if not isinstance(raw, str) or len(raw) > MAX_OUTPUT_CHARS:
+        raise ProviderError("응답이 문자열이 아니거나 너무 깁니다.")
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ProviderError("응답이 올바른 JSON이 아닙니다.") from exc
+    if not isinstance(data, dict) or set(data) != set(FIELDS):
+        raise ProviderError("응답의 항목이 title, lead, body, summary와 다릅니다.")
+    spans = {s.id: s.span for s in sheet.sentences}
+    claims = []
+    for name in FIELDS:
+        rows = data[name]
+        if not isinstance(rows, list) or not rows or len(rows) > MAX_SENTENCES:
+            raise ProviderError(f"{name} 항목이 비어 있거나 형식이 다릅니다.")
+        if name == "title" and len(rows) != 1:
+            raise ProviderError("제목은 하나여야 합니다.")
+        for row in rows:
+            if (not isinstance(row, dict) or set(row) != {"text", "sources"}
+                    or not isinstance(row["text"], str) or not row["text"].strip()
+                    or len(row["text"]) > MAX_SENTENCE_CHARS
+                    or not isinstance(row["sources"], list)
+                    or not all(isinstance(s, str) for s in row["sources"])):
+                raise ProviderError(f"{name} 문장의 형식이 다릅니다.")
+            ids = tuple(dict.fromkeys(row["sources"]))
+            claims.append(Claim(name, " ".join(row["text"].split()),
+                                tuple(spans[i] for i in ids if i in spans),
+                                tuple(i for i in ids if i not in spans)))
+    return Draft(tuple(claims))
+
+
+def process(document: SourceDocument, settings: Settings,
+            provider: DraftProvider | None = None) -> ProcessingResult:
+    """Never raises for bad source text or bad provider output: it needs review."""
+    provider = provider or ExtractiveProvider()
+    sheet = extract_facts(document, settings.lexicon, settings.names)
+    kind = classify(document, settings.categories)
+    style = settings.styles.select(kind.category, kind.article_type)
+    draft, changes, extra = None, [], []
+    try:
+        raw = provider.generate(DraftRequest(sheet, style, kind.category, kind.article_type))
+        draft = parse_output(raw, sheet)
+    except Exception as exc:  # any provider failure must end in review, not in a crash
+        reason = str(exc) if isinstance(exc, ProviderError) else type(exc).__name__
+        logger.warning("Draft generation failed for %s: %s", document.item_id, type(exc).__name__)
+        extra.append(Finding("generation_failed", "needs_review", f"초안을 만들지 못했습니다: {reason}"))
+    if draft:
+        claims = []
+        for claim in draft.claims:
+            korean = is_korean(claim.text)  # no Korean names inside untranslated text
+            text, changed = settings.names.normalize(claim.text) if korean else (claim.text, ())
+            claims.append(replace(claim, text=text))
+            changes += [(claim.field, c) for c in changed]
+        draft = Draft(tuple(claims))
+        extra += check_expressions(draft, settings.expressions)
+        extra += check_style(draft, style)
+    checked = verify_draft(draft or Draft(()), document, settings.lexicon, settings.names)
+    findings = checked.findings if draft else tuple(
+        f for f in checked.findings if f.code != "missing_field")
+    return ProcessingResult(document, sheet, kind, style, draft, tuple(changes),
+                            Report((*extra, *findings), checked.checked_claims),
+                            provider.name, settings.unconfirmed)
