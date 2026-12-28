@@ -17,7 +17,8 @@ import time
 
 from ..processing.normalization import normalize_feed_items
 from ..processing.story_candidates import (
-    StoryRules, missing_reason, suggest_follow_ups, suggest_group,
+    FollowUpSuggestion, StoryItem, StoryRules, arrange_groups, follow_up_match, group_match,
+    missing_reason, suggest_follow_ups,
 )
 from ..sources.registry import Source
 from .config import CollectionConfig
@@ -344,31 +345,64 @@ class _Cycle:
     # -- story candidates -------------------------------------------------
 
     def _suggest_stories(self, rules: StoryRules) -> None:
-        reach = timedelta(hours=rules.group_window_hours)
-        look_back = max(reach, timedelta(days=rules.follow_up_max_days))
-        for item in self.store.items_awaiting_story_check():
-            now = self.clock()
-            with self.store.transaction():
-                note = missing_reason(item, rules)
-                if note is None:
-                    nearby = self.store.story_neighbours(
-                        item.published_at, before=look_back, after=reach  # type: ignore[arg-type]
+        """Check new and changed items, and everything their arrival or change can affect."""
+
+        waiting = self.store.items_awaiting_story_check()
+        if not waiting:
+            return
+        now = self.clock()
+        with self.store.transaction():
+            related = self._related_items(waiting, rules)
+            moved, self.report.grouped_items = self.store.save_groups(
+                related, arrange_groups(related.values(), rules), now
+            )
+            reach = timedelta(days=rules.follow_up_max_days)
+            recheck: dict[str, StoryItem] = {}
+            for item_id in {item.item_id for item in waiting} | moved:
+                item = recheck[item_id] = related[item_id]
+                for later in self.store.items_following(item_id):
+                    recheck[later.item_id] = later
+                if item.published_at is not None:
+                    for later, _ in self.store.story_neighbours(
+                        item.published_at, before=timedelta(0), after=reach
+                    ):
+                        if follow_up_match(later, item, rules):
+                            recheck[later.item_id] = later
+            for item in recheck.values():
+                found: tuple[FollowUpSuggestion, ...] = ()
+                if item.published_at is not None:
+                    found = suggest_follow_ups(
+                        item,
+                        self.store.story_neighbours(
+                            item.published_at, before=reach, after=timedelta(0)),
+                        rules, own_group_id=self.store.group_of(item.item_id),
                     )
-                    group_id = self.store.group_of(item.item_id)
-                    if group_id is None:
-                        group_ids = {group for _, group in nearby if group is not None}
-                        suggestion = suggest_group(
-                            item,
-                            {group: self.store.group_members(group) for group in group_ids},
-                            [other for other, group in nearby if group is None],
-                            rules,
-                        )
-                        if suggestion is not None:
-                            group_id = self.store.save_group_suggestion(suggestion, now)
-                            self.report.grouped_items += 1 if suggestion.group_id else 2
-                    for follow_up in suggest_follow_ups(item, nearby, rules, own_group_id=group_id):
-                        self.report.follow_ups += self.store.save_follow_up(follow_up, now)
-                self.store.finish_story_check(item.item_id, note, now)
+                self.report.follow_ups += self.store.save_follow_ups(item.item_id, found, now)
+            for item in waiting:
+                self.store.finish_story_check(item.item_id, missing_reason(item, rules), now)
+
+    def _related_items(self, items: list[StoryItem], rules: StoryRules) -> dict[str, StoryItem]:
+        """The items plus all that are connected to them by a match or a current group."""
+
+        # A minute more than the window, because matches use rounded hours.
+        reach = timedelta(hours=rules.group_window_hours, minutes=1)
+        related: dict[str, StoryItem] = {}
+        queue = list(items)
+        while queue:
+            item = queue.pop()
+            if item.item_id in related:
+                continue
+            related[item.item_id] = item
+            group_id = self.store.group_of(item.item_id)
+            if group_id is not None:
+                queue += self.store.group_members(group_id)
+            if item.published_at is not None:
+                queue += [
+                    other for other, _ in self.store.story_neighbours(
+                        item.published_at, before=reach, after=reach)
+                    if other.item_id not in related and group_match(item, other, rules)
+                ]
+        return related
 
 
 @dataclass(slots=True)

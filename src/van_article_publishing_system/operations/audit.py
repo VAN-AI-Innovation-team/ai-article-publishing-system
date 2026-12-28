@@ -5,6 +5,7 @@ production deployment should supply a shared transactional database.
 """
 from __future__ import annotations
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -14,6 +15,16 @@ EVENTS = {'review_requested', 'edited', 'approved', 'rejected', 'upload_attempt'
           'upload_reconciled', 'processing_failed', 'review_overdue',
           'source_changed', 'item_excluded'}
 ALERT_EVENTS = {'upload_failed', 'sensitive_flagged', 'processing_failed', 'review_overdue', 'source_changed'}
+
+# A named value only counts when it is not Korean: "토큰: 만료됨" is an ordinary message.
+_SECRET = re.compile(r"""
+    (?:api[\s_-]?key|access[\s_-]?key|private[\s_-]?key|token|passw(?:or)?d|pwd|secret|credentials?
+       |authorization|cookie|비밀번호|암호|토큰|인증키|API\s?키)["']?\s*[:=]\s*["']?[^\s"'가-힣]
+    | (?<![A-Za-z0-9])(?:bearer|basic)\s+(?=\S*\d|\S{20}|(?-i:\S*[a-z][A-Z]))[A-Za-z0-9._~+/=-]{6,}
+    | (?<![A-Za-z0-9])(?:sk-(?=\S*\d)|gh[pousr]_|github_pat_|xox[a-z]-|AKIA)[A-Za-z0-9_-]{6,}
+    | (?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+
+    | ://[^\s/@]+:[^\s/@]+@
+    """, re.I | re.X)
 
 class OperationError(ValueError):
     pass
@@ -60,7 +71,7 @@ class OperationsStore:
             raise OperationError('Sensitive alert requires evidence reference')
         # Avoid storing arbitrary exception strings or tokens: callers must provide
         # a pre-sanitized short, non-secret error description.
-        if error_message and (len(error_message) > 200 or any(x in error_message.lower() for x in ('token=', 'password=', 'apikey=', 'authorization:'))):
+        if error_message and (len(error_message) > 200 or any(x in error_message.lower() for x in ('token=', 'password=', 'apikey=', 'authorization:')) or _SECRET.search(error_message)):
             raise OperationError('Unsafe error message')
         now = datetime.now(timezone.utc).isoformat()
         with closing(self._connect()) as db, db:

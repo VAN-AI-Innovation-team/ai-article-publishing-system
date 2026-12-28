@@ -149,6 +149,7 @@ def _stories(config: CollectionConfig, args: argparse.Namespace) -> int:
         _print_json({
             "note": "편집자 확인용 후보이며 확정된 중복이나 후속 보도가 아닙니다.",
             "groups": store.story_groups(), "follow_ups": store.follow_ups(),
+            "withdrawn": store.withdrawn_suggestions(),
         })
     return 0
 

@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from itertools import permutations
 from pathlib import Path
+import sqlite3
 
 from van_article_publishing_system.collection.config import CollectionConfig
 from van_article_publishing_system.collection.http_client import HttpSettings
@@ -145,6 +147,99 @@ class StoredCandidateTests(unittest.TestCase):
                 self.assertTrue(all(item.body_text == "원문 " + item.title for item in items))
                 undated = next(item for item in items if item.source_id == "c")
                 self.assertEqual(store.item(undated.item_id)["story_note"], "missing_published_at")
+
+
+class RecheckTests(unittest.TestCase):
+    """Suggestions follow the stored titles and times, not the order of collection."""
+
+    BUS = ("a", 0, "한강시 전기버스 40대 도입 발표")
+    SAME = ("b", 1, "한강시, 전기버스 40대 도입")
+    LATER = ("c", 72, "한강시 전기버스 40대 운행 시작")
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def collect(self, name: str, *articles: tuple[str, float, str]):  # noqa: ANN201
+        """Store articles as (source, hours, title) and run one cycle in a new process state."""
+
+        database = self.folder / name
+        config = CollectionConfig(SourceRegistry((), ()), database, http=HttpSettings(), stories=RULES)
+        if not database.exists():
+            run_cycle(config)
+        with CollectionStore(database) as store, store.transaction():
+            for source_id, hours, title in articles:
+                store.save_item(
+                    store.runs(1)[0]["run_id"], make_source(source_id),
+                    NormalizedFeedItem(source_id, title, f"http://site.test/{source_id}", "", "", "",
+                                       "원문", "", True),
+                    published=START + timedelta(hours=hours), body_is_full=True, fetch_page=False, now=START)
+        return run_cycle(config)
+
+    def suggested(self, name: str) -> tuple:
+        with CollectionStore(self.folder / name) as store:
+            groups = [{i["source_id"]: i["basis"] for i in g["items"]} for g in store.story_groups()]
+            links = [(f["earlier_source_id"], f["source_id"], f["basis"]) for f in store.follow_ups()]
+        return sorted(groups, key=sorted), links
+
+    def pairs(self, name: str) -> tuple:
+        groups, links = self.suggested(name)
+        return [sorted(g) for g in groups], [link[:2] for link in links]
+
+    def withdrawn(self, name: str) -> list[dict]:
+        with CollectionStore(self.folder / name) as store:
+            return store.withdrawn_suggestions()
+
+    def test_changed_title_is_checked_again_and_the_old_suggestion_is_kept_as_history(self) -> None:
+        self.collect("x", self.BUS, self.SAME, self.LATER)
+        self.assertEqual(self.pairs("x"), ([["a", "b"]], [("b", "c")]))
+        self.collect("x", ("b", 1, "프로야구 결승전 우승팀 결정"))
+        self.assertEqual(self.pairs("x"), ([], [("a", "c")]))
+        history = self.withdrawn("x")
+        self.assertEqual(sum(row["earlier_item_id"] is None for row in history), 2)
+        self.assertEqual(sum(row["earlier_item_id"] is not None for row in history), 1)
+        self.collect("x", self.SAME)
+        self.assertEqual(self.pairs("x"), ([["a", "b"]], [("b", "c")]))
+
+    def test_member_left_behind_can_join_another_report(self) -> None:
+        self.collect("x", ("a", 0, "예시시 버스 요금 인상 확정"), ("b", 20, "예시시 버스 요금 인상 확정"))
+        self.collect("x", ("c", 40, "예시시 버스 요금 인상 확정"))
+        self.assertEqual(self.pairs("x")[0], [["a", "b"]])
+        self.collect("x", ("a", 0, "프로야구 결승전 우승팀 결정"))
+        self.assertEqual(self.pairs("x")[0], [["b", "c"]])
+
+    def test_result_does_not_depend_on_the_order_of_collection(self) -> None:
+        articles = [self.BUS, self.SAME, self.LATER, ("d", 74, "한강시 전기버스 40대 운행 시작"),
+                    ("e", 24, "한강시 전기버스 40대 도입 확정")]
+        self.collect("together", *articles)
+        expected = self.suggested("together")
+        self.assertTrue(expected[0] and expected[1])
+        for number, order in enumerate(permutations(articles)):
+            for item in order:
+                self.collect(str(number), item)
+            with self.subTest([item[0] for item in order]):
+                self.assertEqual(self.suggested(str(number)), expected)
+
+    def test_repeat_cycles_and_restarts_change_nothing(self) -> None:
+        self.collect("x", self.LATER)
+        self.collect("x", self.SAME, self.BUS)
+        with CollectionStore(self.folder / "x") as store:
+            before = store.story_groups(), store.follow_ups(), store.withdrawn_suggestions()
+        for _ in range(3):
+            report = self.collect("x", self.BUS, self.SAME, self.LATER)
+            self.assertEqual((report.grouped_items, report.follow_ups), (0, 0))
+        with CollectionStore(self.folder / "x") as store:
+            self.assertEqual(
+                (store.story_groups(), store.follow_ups(), store.withdrawn_suggestions()), before)
+
+    def test_database_from_the_previous_version_is_upgraded_and_rechecked(self) -> None:
+        self.collect("x", self.BUS, self.SAME, self.LATER)
+        db = sqlite3.connect(self.folder / "x")
+        db.executescript("DELETE FROM follow_ups; DROP TABLE withdrawn_suggestions; PRAGMA user_version = 1;")
+        db.close()
+        self.collect("x")
+        self.assertEqual(self.pairs("x"), ([["a", "b"]], [("b", "c")]))
 
 
 if __name__ == "__main__":

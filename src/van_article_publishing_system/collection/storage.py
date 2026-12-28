@@ -6,11 +6,12 @@ out of version control.
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import hashlib
 import json
@@ -19,15 +20,25 @@ import sqlite3
 
 from ..processing.normalization import NormalizedFeedItem
 from ..processing.story_candidates import (
-    FollowUpSuggestion, GroupSuggestion, StoryItem,
+    FollowUpSuggestion, Match, StoryItem,
 )
 from ..sources.registry import Source
 from .errors import CollectionError, loggable_url
 from .handoff import CollectedItem
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _TRACKING = re.compile(r"^(utm_\w+|fbclid|gclid|igshid|mc_cid|mc_eid)$", re.I)
 
+# Added in version 2: suggestions that were replaced or no longer hold.
+_WITHDRAWN = """
+CREATE TABLE IF NOT EXISTS withdrawn_suggestions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id TEXT NOT NULL REFERENCES items(item_id),
+  earlier_item_id TEXT REFERENCES items(item_id),
+  group_id TEXT REFERENCES story_groups(group_id),
+  basis TEXT NOT NULL, suggested_at TEXT NOT NULL, withdrawn_at TEXT NOT NULL
+);
+"""
 _SCHEMA = """
 CREATE TABLE source_state (
   source_id TEXT PRIMARY KEY,
@@ -99,7 +110,8 @@ CREATE TABLE follow_ups (
   basis TEXT NOT NULL, created_at TEXT NOT NULL,
   PRIMARY KEY (item_id, earlier_item_id)
 );
-"""
+CREATE INDEX follow_ups_by_earlier ON follow_ups(earlier_item_id);
+""" + _WITHDRAWN
 
 
 class StorageError(RuntimeError):
@@ -159,6 +171,12 @@ class CollectionStore:
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
             self._db.executescript(f"BEGIN; {_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;")
+        elif version == 1:  # its suggestions depended on collection order: check all again
+            self._db.executescript(
+                f"""BEGIN IMMEDIATE; {_WITHDRAWN}
+                CREATE INDEX IF NOT EXISTS follow_ups_by_earlier ON follow_ups(earlier_item_id);
+                UPDATE items SET story_checked_at=NULL; PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"""
+            )
         elif version != SCHEMA_VERSION:
             self._db.close()
             raise StorageError(f"Database schema version {version} is not supported.")
@@ -519,30 +537,106 @@ class CollectionStore:
                WHERE group_id=? ORDER BY published_utc, item_id""", (group_id,)
         )]
 
-    def save_group_suggestion(self, suggestion: GroupSuggestion, now: datetime) -> str:
-        group_id = suggestion.group_id
-        basis = json.dumps([_basis(match) for match in suggestion.matches], ensure_ascii=False)
-        if group_id is None:
-            group_id = "story-" + _digest(*sorted((suggestion.item_id, suggestion.partner_id or "")))[:16]
-            self._db.execute(
-                "INSERT INTO story_groups VALUES (?, 'candidate', ?)", (group_id, _utc(now))
-            )
-            self._db.execute(
-                "INSERT INTO story_group_items VALUES (?,?,?,?)",
-                (suggestion.partner_id, group_id, "[]", _utc(now)),
-            )
-        self._db.execute(
-            "INSERT INTO story_group_items VALUES (?,?,?,?)",
-            (suggestion.item_id, group_id, basis, _utc(now)),
+    def items_following(self, item_id: str) -> list[StoryItem]:
+        """Items currently suggested as a follow-up of this one."""
+
+        return [_story_item(row) for row in self._db.execute(
+            """SELECT items.* FROM items JOIN follow_ups USING (item_id)
+               WHERE earlier_item_id=? ORDER BY item_id""", (item_id,)
+        )]
+
+    def save_groups(
+        self, item_ids: Iterable[str], groups: list[dict[str, tuple[Match, ...]]], now: datetime
+    ) -> tuple[set[str], int]:
+        """Make ``groups`` the current groups of these items. Unchanged rows stay as they are.
+
+        A group keeps its ID while it shares members with the stored one. Returns the
+        items whose group changed and how many of them now have one.
+        """
+
+        before = {}
+        for item_id in item_ids:
+            before[item_id] = self._db.execute(
+                "SELECT * FROM story_group_items WHERE item_id=?", (item_id,)
+            ).fetchone()
+        shared = Counter(
+            (index, before[item_id]["group_id"])
+            for index, group in enumerate(groups) for item_id in group if before[item_id]
         )
+        names: dict[int, str] = {}
+        for (index, group_id), _ in sorted(shared.items(), key=lambda e: (-e[1], e[0][1], e[0][0])):
+            if index not in names and group_id not in names.values():
+                names[index] = group_id
+        after: dict[str, tuple[str, str]] = {}
+        for index, group in enumerate(groups):
+            if index not in names:
+                names[index] = self._new_group(list(group)[:2], now)
+            for item_id, matches in group.items():
+                after[item_id] = (names[index], _basis_json(matches))
+
+        moved: set[str] = set()
+        for item_id, old in before.items():
+            new = after.get(item_id)
+            if new == (old and (old["group_id"], old["basis"])):
+                continue
+            if old:
+                self._withdraw(item_id, None, old["group_id"], old["basis"], old["added_at"], now)
+                self._db.execute("DELETE FROM story_group_items WHERE item_id=?", (item_id,))
+            if new:
+                self._db.execute(
+                    "INSERT INTO story_group_items VALUES (?,?,?,?)", (item_id, *new, _utc(now))
+                )
+            if (new and new[0]) != (old and old["group_id"]):
+                moved.add(item_id)
+        return moved, len(moved & after.keys())
+
+    def _new_group(self, founders: list[str], now: datetime) -> str:
+        group_id = "story-" + _digest(*sorted(founders))[:16]
+        while self._db.execute(
+            "SELECT 1 FROM story_groups WHERE group_id=?", (group_id,)
+        ).fetchone():  # an earlier group of the same items, kept as history
+            group_id = "story-" + _digest(group_id)[:16]
+        self._db.execute("INSERT INTO story_groups VALUES (?, 'candidate', ?)", (group_id, _utc(now)))
         return group_id
 
-    def save_follow_up(self, suggestion: FollowUpSuggestion, now: datetime) -> bool:
-        return self._db.execute(
-            "INSERT OR IGNORE INTO follow_ups VALUES (?,?,?,'candidate',?,?)",
-            (suggestion.item_id, suggestion.earlier_item_id, suggestion.group_id,
-             json.dumps(_basis(suggestion.match), ensure_ascii=False), _utc(now)),
-        ).rowcount == 1
+    def save_follow_ups(
+        self, item_id: str, suggestions: Iterable[FollowUpSuggestion], now: datetime
+    ) -> int:
+        """Make these the current follow-up links of one item. Returns how many are new."""
+
+        after = {s.earlier_item_id: (s.group_id, _basis_json(s.match)) for s in suggestions}
+        before = {row["earlier_item_id"]: row for row in self._db.execute(
+            "SELECT * FROM follow_ups WHERE item_id=?", (item_id,)
+        )}
+        for earlier_id, old in before.items():
+            if after.get(earlier_id) != (old["group_id"], old["basis"]):
+                self._withdraw(
+                    item_id, earlier_id, old["group_id"], old["basis"], old["created_at"], now)
+                self._db.execute(
+                    "DELETE FROM follow_ups WHERE item_id=? AND earlier_item_id=?", (item_id, earlier_id)
+                )
+        for earlier_id, new in after.items():
+            self._db.execute(
+                "INSERT OR IGNORE INTO follow_ups VALUES (?,?,?,'candidate',?,?)",
+                (item_id, earlier_id, *new, _utc(now)),
+            )
+        return len(after.keys() - before.keys())
+
+    def _withdraw(
+        self, item_id: str, earlier_id: str | None, group_id: str | None, basis: str,
+        suggested_at: str, now: datetime,
+    ) -> None:
+        self._db.execute(
+            """INSERT INTO withdrawn_suggestions(item_id, earlier_item_id, group_id, basis,
+                 suggested_at, withdrawn_at) VALUES (?,?,?,?,?,?)""",
+            (item_id, earlier_id, group_id, basis, suggested_at, _utc(now)),
+        )
+
+    def withdrawn_suggestions(self) -> list[dict]:
+        """Suggestions that no longer hold. ``earlier_item_id`` is None for group membership."""
+
+        rows = self._rows("SELECT * FROM withdrawn_suggestions ORDER BY id")
+        return [{**row, "basis": json.loads(row["basis"])} for row in rows]
 
     def finish_story_check(self, item_id: str, note: str | None, now: datetime) -> None:
         self._db.execute(
@@ -607,7 +701,12 @@ def _story_item(row: sqlite3.Row) -> StoryItem:
     return StoryItem(row["item_id"], row["source_id"], row["title"], published)
 
 
-def _basis(match) -> dict:  # noqa: ANN001
+def _basis_json(matches: Match | tuple[Match, ...]) -> str:
+    value = [_basis(m) for m in matches] if isinstance(matches, tuple) else _basis(matches)
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _basis(match: Match) -> dict:
     return {
         "compared_with": match.item_id, "title_similarity": match.similarity,
         "shared_words": list(match.shared_words), "hours_apart": match.hours_apart,
