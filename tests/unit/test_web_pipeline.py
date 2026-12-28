@@ -1,37 +1,77 @@
-"""Boundary with lanes A and B."""
-from van_article_publishing_system.collection.feeds import FeedItem
-from van_article_publishing_system.processing.normalization import normalize_feed_item
-from van_article_publishing_system.web.pipeline import CollectedItem, aware_time, from_normalized, literal_check
+"""Re-checking edited text: the pairing with the source and wrong edits that must not pass."""
+import pytest
+
+from van_article_publishing_system.collection.handoff import CollectedItem
+from van_article_publishing_system.web.pipeline import ProcessingError, build_pipeline, is_fictional
+
+BODY = """해오름시는 2026년 12월 21일부터 시립도서관을 평일 밤 10시까지 연다고 18일 밝혔다.
+
+시가 주민 1240명에게 물은 결과 68%가 야간 개방을 원한다고 답했다.
+
+이하늘 국장은 "요청이 가장 많았다"고 말했다.
+
+박바다 팀장은 예산 3억원을 쓴다고 설명했다. 이용자는 지난해보다 5% 늘었다. 기온은 영하 3도였다."""
+TITLE = "해오름시립도서관, 밤 10시까지 연다"
+ITEM = CollectedItem("i", "s", "가상", "http://x.test/1", "2026-12-18T09:00:00+09:00", TITLE, BODY, True)
 
 
-def test_normalized_feed_item_becomes_contract_item():
-    raw = FeedItem("src", "제목", "https://example.invalid/1", "g1", "Mon, 28 Dec 2026 09:00:00 +0900",
-                   None, "요약", "<p>본문 10명</p>")
-    item = from_normalized(normalize_feed_item(raw).item, "가상 매체")
-    assert (item.source_id, item.source_name, item.text) == ("src", "가상 매체", "본문 10명")
-    assert item.published_at == "2026-12-28T09:00:00+09:00"
-    assert item.item_id == from_normalized(normalize_feed_item(raw).item, "가상 매체").item_id
-    assert not item.synthetic
+@pytest.fixture(scope="module")
+def pipeline(tmp_path_factory):
+    return build_pipeline(tmp_path_factory.mktemp("data"))
 
 
-def test_time_without_offset_stays_unknown():
-    assert aware_time("2026-12-28T09:00:00") is None
-    assert aware_time("어제") is None
-    assert aware_time("") is None
+def status(pipeline, body, item=ITEM):
+    lead = "이용자는 지난해보다 5% 늘었다."
+    return pipeline.verify(item, {"title": TITLE, "lead": lead, "body": body, "summary": lead}, 3).evidence.status
 
 
-def check(text, body, url="https://example.invalid/1", facts=()):
-    item = CollectedItem("i", "s", "가상", url, "2026-01-01T00:00:00+00:00", "제목", text)
-    return literal_check(item, {"title": "제목", "lead": "리드", "body": body, "summary": "요약"}, 3, facts)
+@pytest.mark.parametrize("body", [
+    "시가 주민 1240명에게 물은 결과 68%가 야간 개방을 원한다고 답했다.",
+    "주민 1240명에게 물은 결과 68%가 야간 개방을 원한다고 답했다.",
+    "박바다 팀장은 예산 3억원을 쓴다고 설명했다. 기온은 영하 3도였다.",
+])
+def test_faithful_text_passes(pipeline, body):
+    assert status(pipeline, body) == "normal"
 
 
-def test_literal_check_numbers_and_quotes():
-    fact = (("c", "1,200명이 왔다"),)
-    assert check("1,200명이 왔다", "1200명", facts=fact).status == "normal"
-    assert check("1,200명이 왔다", "1,500명", facts=fact).status == "error"
-    assert check("그는 \"좋다\"고 했다", "그는 “좋다”고 했다", facts=(("c", "그는"),)).status == "normal"
-    assert check("그는 \"좋다\"고 했다", "그는 “나쁘다”고 했다").status == "error"
-    assert check("Opens in June.", "6월에 연다", facts=(("c", "Opens"),)).status == "normal"
-    assert check("글", "글", facts=(("c", "없는 근거"),)).status == "error"
-    assert check("글", "글").status == "needs_review"  # no fact cards is not a pass
-    assert check("글", "글", url="javascript:alert(1)", facts=(("c", "글"),)).status == "needs_review"
+@pytest.mark.parametrize("body", [
+    "시가 주민 2140명에게 물은 결과 68%가 야간 개방을 원한다고 답했다.",
+    "시가 주민 68%에게 물은 결과 1240명이 야간 개방을 원한다고 답했다.",
+    "시가 주민 1240명에게 물은 결과 68%가 야간 개방을 원하지 않는다고 답했다.",
+    "박바다 팀장은 \"요청이 가장 많았다\"고 말했다.",
+    "이하늘 팀장은 \"요청이 가장 많았다\"고 말했다.",
+    "이하늘 국장은 \"요청이 없었다\"고 말했다.",
+    "박바다 팀장은 예산 3억달러를 쓴다고 설명했다.",
+    "이용자는 지난해보다 5% 줄었다.",
+    "이용자는 지난해보다 -5% 늘었다.",
+    "이용자는 지난해보다 ▲5% 늘었다.",
+    "이용자는 지난해보다 5% 늘었다?",
+    "이용자는 지난해보다 5% 늘었다(中止).",
+    "① 이용자는 지난해보다 5% 늘었다.",
+    "기온은 3도였다.",
+    "해오름시는 2026년 12월 21일부터 시립도서관을 밤 10시까지 연다고 18일 밝혔다.",
+    "전혀 다른 이야기다.",
+    "<b>이용자</b>는 지난해보다 5% 늘었다.",
+    "",
+])
+def test_wrong_or_unconfirmed_text_does_not_pass(pipeline, body):
+    assert status(pipeline, body) != "normal"
+
+
+def test_dropped_sign_is_noticed(pipeline):
+    from dataclasses import replace
+    item = replace(ITEM, body_text=BODY + " 수출은 ▲5.2% 변했다.")
+    assert status(pipeline, "수출은 ▲5.2% 변했다.", item) == "normal"
+    assert status(pipeline, "수출은 5.2% 변했다.", item) != "normal"
+
+
+def test_partial_source_and_very_long_text_are_not_checked(pipeline):
+    from dataclasses import replace
+    with pytest.raises(ProcessingError):
+        status(pipeline, BODY, replace(ITEM, full_text_collected=False))
+    with pytest.raises(ProcessingError):
+        status(pipeline, "이용자는 늘었다.\n" * 200)
+
+
+def test_fictional_addresses():
+    assert is_fictional("http://city.test/a") and not is_fictional("https://example.com/.test")

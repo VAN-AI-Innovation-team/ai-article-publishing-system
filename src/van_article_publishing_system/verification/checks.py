@@ -35,6 +35,16 @@ REFERS_BACK = re.compile(r"(?:그는|그가|그의|그녀[는가의]|그들[은�
                          r"이 (?:회사|사업|제품|기관|단체|업체|사건|사고)|해당)(?=[\s,가-힣])")
 
 
+# Everything the word and figure checks can read, plus neutral punctuation. Any other
+# character (漢字, ①, ▲, ?, emoji) is invisible to them and must come from the source.
+_UNREAD = re.compile(rf"[^{HANGUL}A-Za-z0-9\s.,·&%'\"“”‘’()\[\]:;~…/-]")
+_SIGNED = re.compile(rf"(?<![{HANGUL}A-Za-z0-9])([-−–+▲△▼▽])\s?(\d[\d,.]*\d|\d)")
+
+
+def _signed(text: str) -> set[tuple[str, str]]:
+    return {("-" if sign in "−–" else sign, number) for sign, number in _SIGNED.findall(text)}
+
+
 def injection_matches(text: str, lexicon: Lexicon) -> list[re.Match]:
     return [m for p in lexicon.injection for m in re.finditer(p, text, re.I)]
 
@@ -294,6 +304,17 @@ class _Checker:
         if places != sorted(places):
             add("figure_order_changed", "needs_review",
                 "수치의 순서가 근거 문장과 다릅니다. 기준값과 결과값이 바뀌지 않았는지 확인하세요.",
+                evidence=joined)
+
+        if unread := [c for c in dict.fromkeys(_UNREAD.findall(text)) if c not in joined]:
+            add("unreadable_character", "needs_review",
+                "원문에 없고 자동으로 대조할 수 없는 문자·기호입니다: " + " ".join(unread), evidence=joined)
+        # "-5%" for "5%", or "5%" for "▲5%"
+        used, real = _signed(text), _signed(joined)
+        plain = {t.text for t in figures(text) if t.kind == "number"}
+        if used - real or any(re.search(rf"(?<!\d){re.escape(n)}(?!\d)", t)
+                              for _, n in real - used for t in plain):
+            add("sign_changed", "needs_review", "수치 앞의 부호(+, -, ▲ 등)가 근거 문장과 다릅니다.",
                 evidence=joined)
 
         roles: dict[str, set[str]] = {}

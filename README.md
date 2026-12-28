@@ -23,7 +23,7 @@
 
 ## 편집자 화면 데모 실행
 
-지어낸 예시 기사로 검수, 수정, 승인·반려, 모의 CMS 초안 전달까지 해 볼 수 있습니다. 외부로 나가는 것은 없습니다.
+지어낸 예시 매체에서 기사를 수집해 초안 작성, 원문 대조, 검수, 승인, 모의 CMS 초안 전달까지 이어서 해 볼 수 있습니다. 인터넷에 접속하지 않습니다. AI가 연결되어 있지 않아 초안은 원문 문장을 골라 옮긴 것입니다.
 
 1. [uv](https://docs.astral.sh/uv/getting-started/installation/)를 설치합니다. 필요한 Python은 uv가 준비합니다.
 2. 저장소 폴더에서 실행합니다. macOS 터미널과 Windows PowerShell에서 명령이 같습니다.
@@ -35,7 +35,8 @@ uv run demo.py
 브라우저가 자동으로 열립니다. 열리지 않으면 터미널에 나온 주소를 여세요. 끄려면 `Ctrl+C`를 누릅니다.
 처음 상태로 되돌리려면 데모를 끈 뒤 `uv run demo.py --reset`을 실행합니다.
 
-- [따라 해 보기와 수집·AI 연결 방법](docs/editor-demo.md)
+- [따라 해 보기와 연결 구조](docs/editor-demo.md)
+- [수집](docs/collection-pipeline.md), [AI 처리와 대조](docs/ai-processing.md)
 - [The Sheerit 연동 접점과 확인할 질문](docs/thesheerit-integration.md)
 
 전체 테스트:

@@ -1,0 +1,36 @@
+# 편집자 화면 데모용 수집 설정. fixture_site 가 있어 이 폴더 밖으로는 요청하지 않습니다.
+# 모든 기준값은 동작 확인용 예시이며 편집 측이 확정한 기준이 아닙니다.
+sources_file: "sources.yaml"
+database: "../../var/editor-demo-collection.sqlite3"  # 데모는 자기 데이터 폴더를 대신 씁니다.
+fixture_site: "site"
+
+http:
+  min_interval_seconds: 0  # 로컬 예시라서 0. 실제 출처에는 쓰지 마세요.
+retry:
+  max_attempts: 2
+  backoff_seconds: 0
+
+sources:
+  DEMO-CITY:
+    naive_utc_offset: "+09:00"
+    fulltext:
+      allowed: true
+    listing:
+      urls: ["http://city.test/press/"]
+      item: "ul.board li"
+      link: "a.subject"
+      published: "span.date"
+      published_format: "%Y.%m.%d %H:%M"
+  DEMO-DAILY:
+    fulltext:
+      allowed: true
+      container: "div.article-body"
+
+stories:
+  group_window_hours: 24
+  group_min_similarity: 0.6
+  group_min_shared_words: 3
+  follow_up_min_gap_hours: 24
+  follow_up_max_days: 14
+  follow_up_min_similarity: 0.4
+  follow_up_min_shared_words: 3

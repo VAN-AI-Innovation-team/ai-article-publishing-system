@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from van_article_publishing_system.editorial.review_query import web_url
 from van_article_publishing_system.web.desk import DEMO_SECTIONS, OPEN, ROLES
+from van_article_publishing_system.web.pipeline import is_fictional
 
 KST = timezone(timedelta(hours=9), "KST")
 
@@ -23,6 +24,7 @@ EVENTS = {
     "upload_failed": "모의 CMS로 보내지 못함", "upload_reconciled": "전달 결과를 사람이 확인함",
     "sensitive_flagged": "민감 사안으로 표시", "processing_failed": "자동 처리 실패",
     "review_overdue": "검수 대기 시간 초과",
+    "source_changed": "원문이 바뀌어 다시 대조 필요", "item_excluded": "기사 후보에서 제외",
 }
 ERRORS = {
     "authentication": "CMS가 인증을 거절했습니다. 글은 들어가지 않았습니다.",
@@ -30,6 +32,9 @@ ERRORS = {
     "response": "보냈지만 답을 받지 못했습니다. 글이 들어갔을 수도 있습니다.",
     "unknown": "알 수 없는 오류입니다. 글이 들어갔는지 확인해야 합니다.",
     "empty_source_text": "원문 본문이 비어 있어 초안을 만들지 않았습니다.",
+    "no_full_text": "원문 전문을 받지 못해 초안을 만들지 않았습니다. 다음 수집 때 다시 시도합니다.",
+    "generation_failed": "초안을 만들지 못했습니다. 다음 수집 때 다시 시도합니다.",
+    "too_long_to_check": "문장이 너무 많거나 길어 대조하지 못했습니다.",
     "incomplete_draft": "초안에 빠진 항목이 있습니다.",
     "verification": "원문 대조를 끝내지 못했습니다.", "unexpected": "예상하지 못한 오류입니다.",
 }
@@ -39,8 +44,24 @@ NOTICES = {
     "sent": "모의 CMS에 초안으로 보냈습니다. 실제 사이트에는 올라가지 않았습니다.",
     "flagged": "민감 사안으로 표시하고 모의 알림을 남겼습니다. 실제 알림은 나가지 않습니다.",
     "reconciled": "전달 결과를 기록했습니다.", "role": "데모 역할을 바꿨습니다.",
-    "mode": "모의 CMS 상태를 바꿨습니다.", "intake": "새 기사를 확인했습니다. 실패한 기사는 ‘기록·실패’에 있습니다.",
+    "mode": "모의 CMS 상태를 바꿨습니다.", "intake": "새 기사를 확인했습니다.",
 }
+SOURCE_ERRORS = {  # collection error type -> plain words; others show the generic text
+    "timeout": "시간 안에 답하지 않았습니다.", "dns": "주소를 찾지 못했습니다.",
+    "connection": "연결하지 못했습니다.", "server_error": "상대 서버에 오류가 났습니다.",
+    "rate_limited": "요청이 많다고 거절했습니다.", "not_found": "피드나 목록 주소가 없습니다.",
+    "access_denied": "접근을 거절했습니다.", "robots_disallowed": "수집을 허용하지 않는 곳입니다.",
+    "structure_changed": "목록 화면의 구조가 바뀌었습니다.", "invalid_format": "피드 형식이 맞지 않습니다.",
+}
+FACT_KINDS = {"person": "인물", "organisation": "기관", "date": "날짜", "time": "시각",
+              "number": "수치", "quote": "인용"}
+RELATED = {"same": "같은 사안일 수 있음", "earlier": "이 기사보다 먼저 나온 관련 보도일 수 있음",
+           "later": "이 기사의 후속 보도일 수 있음"}
+RULE_FACTS = {"is_advertising": "광고 여부", "is_core_media": "핵심 매체 여부", "mentions_korea": "한국 관련 여부",
+              "simultaneous_media_count": "동시 보도 매체 수", "daily_view_rank": "당일 조회수 순위",
+              "source_type": "출처 유형", "필수 메타데이터 누락": "아직 모르는 정보"}
+DECISIONS = {"candidate": "기사 후보", "needs_review": "추가 확인 필요"}
+FIELD_NAMES = {"title": "제목", "lead": "리드", "body": "본문", "summary": "요약"}
 MODES = {"ok": "정상으로 받기", "authentication": "인증 오류 내기", "no_response": "받고 나서 응답 끊기"}
 
 
@@ -118,7 +139,23 @@ TABS = (("waiting", "검수 대기"), ("approved", "승인됨"), ("send_failed",
         ("sent", "보냄"), ("rejected", "반려됨"), ("all", "전체"))
 
 
-def listing(page: Page, views: list[dict], tab: str) -> str:
+def _last_intake(last: dict | None) -> str:
+    if not last:
+        return ""
+    parts = [f'마지막 확인 {when(last["at"])}', f'새 초안 {last["drafted"]}건', f'이미 받은 기사 {last["known"]}건']
+    for key, name in (("changed", "바뀐 원문"), ("excluded", "후보에서 제외"), ("failed", "초안을 못 만든 기사")):
+        if last[key]:
+            parts.append(f"{name} {last[key]}건")
+    if last["skipped"]:
+        parts.append(f"방금 확인해 건너뛴 곳 {last['skipped']}곳")
+    if last["failed_sources"]:
+        parts.append("수집 실패: " + e(", ".join(last["failed_sources"])))
+    if last["error"]:
+        parts.append("수집을 끝내지 못했습니다")
+    return '<p class="meta intake">' + "".join(f"<span>{p}</span>" for p in parts) + '<a href="/history">자세히</a></p>'
+
+
+def listing(page: Page, views: list[dict], tab: str, last: dict | None) -> str:
     counts = {key: sum(v["state"] == key for v in views) for key, _ in TABS}
     counts["all"] = len(views)
     tabs = "".join('<a href="/?tab={0}"{1}>{2} <b>{3}</b></a>'.format(
@@ -129,27 +166,83 @@ def listing(page: Page, views: list[dict], tab: str) -> str:
         if tab != "all" and v["state"] != tab:
             continue
         article, item = v["article"], v["item"]
-        since = datetime.fromisoformat(v["events"][0]["occurred_at"])
+        since = datetime.fromisoformat(v["created_at"])
         waited = f'<span>대기 {span((now - since).total_seconds())}</span>' if article.status in OPEN else ""
         rows += f"""<li><a href="{e(link(article.id))}"><span class="row-main"><strong>{e(article.title)}</strong>
 <span class="meta"><span>{e(item.source_name if item else "출처 없음")}</span><span>버전 {article.revision}</span>{waited}</span></span>
 <span class="row-side">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}</span></a></li>"""
     body = f'<ul class="rows">{rows}</ul>' if rows else '<p class="empty">이 목록에는 기사가 없습니다.</p>'
     return f"""<div class="head"><h1>검수 목록</h1>
-<form method="post" action="/intake">{page.hidden()}<button class="plain">새 기사 확인</button></form></div>
+<form method="post" action="/intake">{page.hidden()}<button class="plain">새 기사 확인</button></form></div>{_last_intake(last)}
 <nav class="tabs" aria-label="상태별 보기">{tabs}</nav>{body}"""
 
 
 # --- article ---
 
-def _facts(v: dict) -> str:
-    order = {"error": 0, "needs_review": 1, "normal": 2}
-    pairs = sorted(zip(v["facts"], v["fact_statuses"]), key=lambda p: order[p[1]])
-    if not pairs:
+def _problems(items: list[dict]) -> str:
+    out = ""
+    for p in items:
+        found = f'<p class="cite">원문에서 비슷한 부분: {e(p["evidence"])}</p>' if p["evidence"] else ""
+        hint = f'<p>제안: {e(p["suggestion"])}</p>' if p["suggestion"] else ""
+        out += f'<li class="{FACTS[p["severity"]][1]}">{e(p["message"])}{found}{hint}</li>'
+    return f'<ul class="why">{out}</ul>' if out else ""
+
+
+def _checks(v: dict) -> str:
+    """Problems first, each beside its source sentence; clean sentences are folded."""
+    report = v["report"]
+    if not v["facts"]:
         return '<p class="empty">이 버전의 대조 결과가 없습니다.</p>'
+    if not report.get("claims"):  # no stored explanation: show what the gate itself uses
+        return '<ul class="facts">' + "".join(
+            f'<li class="{FACTS[s][1]}"><div><strong>{e(f.claim)}</strong>{chip(FACTS[s])}</div><p>{e(f.evidence)}</p></li>'
+            for f, s in zip(v["facts"], v["fact_statuses"])) + "</ul>"
+
+    def row(c):
+        source = " / ".join(c["sources"])
+        return f"""<li class="{FACTS[c["status"]][1]}"><div><strong>{e(c["text"])}</strong>{chip(FACTS[c["status"]])}</div>
+<p class="where">{FIELD_NAMES[c["field"]]}</p>{_problems(c["problems"])}
+<p class="cite">대조한 원문: {e(source) or "해당하는 문장을 찾지 못했습니다."}</p></li>"""
+    order = {"error": 0, "needs_review": 1}
+    bad = sorted((c for c in report["claims"] if c["status"] != "normal"), key=lambda c: order[c["status"]])
+    good = [c for c in report["claims"] if c["status"] == "normal"]
+    reworded = [c for c in good if not c["copied"]]
+    good = [c for c in good if c["copied"]]
+    out = _problems(report["general"])
+    if bad:
+        out += '<ul class="facts">' + "".join(map(row, bad)) + "</ul>"
+    if reworded:
+        out += ('<h3>고쳐 쓴 문장</h3><p class="hint">다른 점을 찾지 못했지만 원문을 그대로 옮긴 문장은 아닙니다. '
+                '빠진 말 때문에 뜻이 달라지지 않았는지 직접 비교하세요.</p>'
+                f'<ul class="facts">{"".join(map(row, reworded))}</ul>')
+    if good:
+        out += f'<details><summary>원문을 그대로 옮긴 문장 {len(good)}개 보기</summary><ul class="facts">{"".join(map(row, good))}</ul></details>'
+    return out
+
+
+def _fact_cards(notes: dict) -> str:
+    facts = notes.get("facts")
+    if not facts:
+        return '<p class="empty">원문에서 뽑은 사실이 없습니다.</p>'
     return '<ul class="facts">' + "".join(
-        f'<li class="{FACTS[s][1]}"><div><strong>{e(f.claim)}</strong>{chip(FACTS[s])}</div>'
-        f'<p>{e(f.evidence) or "근거 문장이 없습니다."}</p></li>' for f, s in pairs) + "</ul>"
+        f'<li><div><strong>{e(f["text"])}</strong><span class="where">{e(FACT_KINDS.get(f["kind"], f["kind"]))}</span></div>'
+        f'<p class="cite">{e(f["sentence"])}</p></li>' for f in facts) + "</ul>"
+
+
+def _related(related: list[dict] | None) -> str:
+    if related is None:
+        return '<p class="empty">수집 기록을 읽지 못해 제안을 보여 줄 수 없습니다.</p>'
+    if not related:
+        return '<p class="empty">비슷한 기사를 찾지 못했습니다.</p>'
+    rows = ""
+    for r in related:
+        title = e(r["title"])
+        if r["state"]:
+            title = f'<a href="{e(link(r["item_id"]))}">{title}</a>'
+        state = chip(STATES[r["state"]]) if r["state"] else ""
+        rows += f"""<li><div><strong>{title}</strong>{state}</div><p>{RELATED[r["kind"]]}</p>
+<p class="meta"><span>{e(r["source_name"])}</span><span>{when(r["published_at"])}</span><span>겹친 제목 단어: {e(", ".join(r["shared_words"]))}</span></p></li>"""
+    return f'<ul class="facts">{rows}</ul>'
 
 
 def _source(v: dict) -> str:
@@ -157,7 +250,7 @@ def _source(v: dict) -> str:
     if item is None:
         return '<p class="empty">저장된 원문이 없습니다.</p>'
     # Only http(s) addresses that passed validation become links.
-    if item.synthetic:
+    if is_fictional(item.original_url):
         address = f"{e(item.original_url)} (가상 주소라 열리지 않습니다)"
     elif web_url(item.original_url):
         address = f'<a href="{e(item.original_url)}" target="_blank" rel="noopener noreferrer">{e(item.original_url)}</a>'
@@ -165,7 +258,7 @@ def _source(v: dict) -> str:
         address = e(item.original_url) or "알 수 없음"
     return f"""<dl class="source"><dt>출처</dt><dd>{e(item.source_name) or "알 수 없음"}</dd>
 <dt>게시</dt><dd>{when(item.published_at)}</dd><dt>주소</dt><dd class="url">{address}</dd></dl>
-<h3>{e(item.title)}</h3><div class="text">{paragraphs(item.text)}</div>"""
+<h3>{e(item.title)}</h3><div class="text">{paragraphs(item.body_text)}</div>"""
 
 
 def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
@@ -184,6 +277,9 @@ def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
 <dt>분류</dt><dd>{e(values["category"]) or "없음"}</dd><dt>태그</dt><dd>{tags}</dd></dl>{reopen}"""
     options = '<option value="">고르세요</option>' + "".join(
         f'<option{" selected" if name == values["category"] else ""}>{e(name)}</option>' for name in DEMO_SECTIONS)
+    suggested = v["notes"].get("category", {})
+    hint = (f'자동 분류 제안: {e(suggested["label"])}. ' if suggested.get("label")
+            else f'자동 분류 제안 없음({e(suggested["reason"])}). ' if suggested.get("reason") else "")
     return f"""<form id="draft" method="post" action="/save">{page.hidden(id=article.id, revision=article.revision)}
 <label for="title">제목</label><input id="title" name="title" value="{e(values["title"])}" required>
 <label for="lead">리드</label><textarea id="lead" name="lead" rows="3" required>
@@ -194,7 +290,7 @@ def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
 {e(values["summary"])}</textarea>
 <div class="pair"><div><label for="category">분류</label><select id="category" name="category">{options}</select></div>
 <div><label for="tags">태그 <small>쉼표로 구분</small></label><input id="tags" name="tags" value="{e(values["tags"])}"></div></div>
-<p class="hint">분류는 연습용이며 실제 CMS의 분류가 아닙니다. 대표 이미지는 전달 규격이 정해지지 않아 아직 넣을 수 없습니다.</p>
+<p class="hint">{hint}분류 이름은 확정 전 예시이고 실제 CMS의 분류가 아닙니다. 태그는 원문과 대조하지 않습니다. 대표 이미지는 전달 규격이 정해지지 않아 아직 넣을 수 없습니다.</p>
 <p class="actions"><button>저장하고 원문과 대조</button></p></form>"""
 
 
@@ -236,6 +332,8 @@ def _timeline(v: dict) -> str:
         extra = ""
         if event["event_type"] == "rejected" and reasons:
             extra = f"<p>{e(reasons.pop(0))}</p>"
+        elif event["event_type"] == "source_changed":
+            extra = "<p>그전의 대조 결과와 승인은 더 이상 쓰지 않습니다.</p>"
         elif event["error_type"]:
             extra = f"<p>{e(ERRORS.get(event['error_type'], event['error_type']))}</p>"
         rows += f'<li>{when(event["occurred_at"])}<div><strong>{e(EVENTS[event["event_type"]])}</strong> <span>{e(event["actor_id"] or "자동")}</span>{extra}</div></li>'
@@ -243,8 +341,8 @@ def _timeline(v: dict) -> str:
 
 
 def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None = None,
-            edit: bool = False, reason: str = "") -> str:
-    a = v["article"]
+            edit: bool = False, reason: str = "", related: list[dict] | None = ()) -> str:
+    a, notes = v["article"], v["notes"]
     editing = a.status in OPEN or ((edit or typed is not None) and not v["sent"] and not v["unresolved"])
     kept = ""
     if mine:
@@ -252,16 +350,30 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
             f"<dt>{name}</dt><dd>{paragraphs(mine[key])}</dd>" for key, name in
             (("title", "제목"), ("lead", "리드"), ("body", "본문"), ("summary", "요약"))) + "</dl></section>"
     flagged = any(x["event_type"] == "sensitive_flagged" and x["evidence_ref"] == f"revision:{a.revision}" for x in v["events"])
+    alert = ""
+    if notes.get("planted") and a.revision == 1:
+        alert += '<p class="flash warn">대조 기능을 보여 주려고 수치와 이름을 일부러 틀리게 바꾼 초안입니다.</p>'
+    if v["source_changed"]:
+        alert += '<p class="flash bad">초안을 만든 뒤 원문이 바뀌었습니다.' + (" 이미 보낸 글이니 CMS 담당자에게 알려 주세요." if v["sent"] else " 새 원문과 다시 대조하기 전에는 보낼 수 없습니다.") + "</p>"
+    candidate = notes.get("candidate", {})
+    why = candidate.get("reason", "")
+    for name, label in RULE_FACTS.items():
+        why = why.replace(name, label)
+    news = f'<p class="meta">기사 후보 판단: {e(DECISIONS.get(candidate["decision"], "알 수 없음"))} ({e(why)})</p>' if candidate else ""
+    sample = "대조 규칙과 이름 사전은 편집팀이 확정하기 전의 예시값입니다. " if notes.get("unconfirmed") else ""
     recheck = f'<form method="post" action="/recheck">{page.hidden(id=a.id, revision=a.revision)}<button class="plain">다시 대조</button></form>' if a.status in OPEN else ""
     flag = '<p class="hint">이 버전은 민감 사안으로 표시되어 있습니다.</p>' if flagged else f"""<form method="post" action="/flag">{page.hidden(id=a.id)}<button class="plain">민감 사안으로 표시</button></form>
 <p class="hint">무엇이 민감 사안인지는 편집팀 기준이 아직 없어 사람이 직접 표시합니다.</p>"""
     return f"""<p class="back"><a href="/">← 검수 목록</a></p>
-<div class="head"><div><h1>{e(a.title)}</h1><p class="meta">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}<span>버전 {a.revision}</span></p></div>
-<p class="jump"><a href="#h-source">원문 ↓</a> <a href="#h-facts">대조 결과 ↓</a> <a href="#decision">결정 ↓</a></p></div>{kept}
+<div class="head"><div><h1>{e(a.title)}</h1><p class="meta">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}<span>버전 {a.revision}</span></p>{news}</div>
+<p class="jump"><a href="#h-source">원문 ↓</a> <a href="#h-facts">대조 결과 ↓</a> <a href="#decision">결정 ↓</a></p></div>{alert}{kept}
 <div class="cols"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
 <div class="stack"><section class="panel" aria-labelledby="h-source"><h2 id="h-source">원문</h2>{_source(v)}</section>
-<section class="panel" aria-labelledby="h-facts"><div class="head"><h2 id="h-facts">사실 카드와 대조 결과</h2>{recheck}</div>
-<p class="hint">자동 대조는 숫자와 따옴표 인용이 원문에 있는지만 봅니다. 이름, 단위, 맥락은 사람이 직접 확인해야 합니다.</p>{_facts(v)}</section></div></div>
+<section class="panel" aria-labelledby="h-facts"><div class="head"><h2 id="h-facts">원문 대조 결과</h2>{recheck}</div>
+<p class="hint">{sample}‘이상 없음’은 원문과 다른 점을 찾지 못했다는 뜻이지 사실이라는 뜻이 아닙니다.</p>{_checks(v)}</section></div></div>
+<div class="cols"><section class="panel" aria-labelledby="h-rel"><h2 id="h-rel">관련 기사 제안</h2>
+<p class="hint">제목 단어가 겹쳐 자동으로 찾은 제안입니다. 같은 사안인지는 사람이 판단하세요.</p>{_related(related)}</section>
+<section class="panel" aria-labelledby="h-cards"><h2 id="h-cards">사실 카드</h2><details><summary>원문에서 뽑은 사실 {len(notes.get("facts", []))}개 보기</summary>{_fact_cards(notes)}</details></section></div>
 <div class="cols"><section class="panel" id="decision" aria-labelledby="h-dec"><h2 id="h-dec">결정</h2>{_decision(page, v, editing, reason)}</section>
 <section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2>{_timeline(v)}{flag}</section></div>"""
 
@@ -283,7 +395,8 @@ def cms(page: Page, drafts: list[dict], mode: str) -> str:
 <h2 class="section">받은 초안 {len(drafts)}건</h2>{f'<ul class="cards">{rows}</ul>' if rows else '<p class="empty">아직 받은 초안이 없습니다.</p>'}"""
 
 
-def history(page: Page, failures: list[dict], events: list[dict], alerts: int, title_of, known) -> str:
+def history(page: Page, failures: list[dict], events: list[dict], alerts: int, title_of, known,
+            sources: list[dict] | None) -> str:
     def rows(items):
         out = ""
         for x in items:
@@ -293,8 +406,19 @@ def history(page: Page, failures: list[dict], events: list[dict], alerts: int, t
             cause = f'<p>{e(ERRORS.get(x["error_type"], x["error_type"]))}</p>' if x["error_type"] else ""
             out += f'<li>{when(x["occurred_at"])}<div><strong>{e(EVENTS[x["event_type"]])}</strong> <span>{e(x["actor_id"] or "자동")}</span><p>{name}</p>{cause}</div></li>'
         return f'<ol class="timeline">{out}</ol>' if out else '<p class="empty">기록이 없습니다.</p>'
-    return f"""<h1>기록·실패</h1><div class="cols"><section class="panel"><h2>실패 {len(failures)}건</h2>{rows(failures)}
-<p class="hint">모의 알림: 이번에 켠 뒤 {alerts}건. 실제 알림을 보낼 곳과 기준은 아직 정해지지 않았습니다.</p></section>
+    outlets = ""
+    if sources is None:
+        outlets = "<li>수집 기록을 읽지 못했습니다. 이미 만든 초안은 그대로 있습니다.</li>"
+    for x in sources or ():
+        failed = x["last_status"] in ("failed", "partial")
+        state = ("실패", "bad") if failed else ("정상", "ok") if x["last_status"] else ("아직 확인 안 함", "off")
+        cause = f'<p>{e(SOURCE_ERRORS.get(x["last_error_type"], "수집하지 못했습니다."))} 연속 실패 {e(x["consecutive_failures"])}회</p>' if failed else ""
+        outlets += f"""<li><div><strong>{e(x["name"])}</strong>{chip(state)}</div>{cause}
+<p class="meta"><span>확인 {when(x.get("last_checked_at"))}</span><span>성공 {when(x.get("last_success_at")) if x.get("last_success_at") else "없음"}</span></p></li>"""
+    return f"""<h1>기록·실패</h1><div class="cols"><div class="stack"><section class="panel"><h2>수집처 상태</h2>
+<ul class="facts">{outlets}</ul><p class="hint">실패한 곳은 다음에 다시 확인합니다. 이미 받은 기사는 그대로 남아 있습니다.</p></section>
+<section class="panel"><h2>처리 실패 {len(failures)}건</h2>{rows(failures)}
+<p class="hint">모의 알림: 이번에 켠 뒤 {alerts}건. 실제 알림을 보낼 곳과 기준은 아직 정해지지 않았습니다.</p></section></div>
 <section class="panel"><h2>최근 처리 기록</h2>{rows(events)}</section></div>"""
 
 

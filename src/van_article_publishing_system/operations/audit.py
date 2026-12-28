@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 EVENTS = {'review_requested', 'edited', 'approved', 'rejected', 'upload_attempt', 'upload_succeeded', 'upload_failed', 'sensitive_flagged',
-          'upload_reconciled', 'processing_failed', 'review_overdue'}
-ALERT_EVENTS = {'upload_failed', 'sensitive_flagged', 'processing_failed', 'review_overdue'}
+          'upload_reconciled', 'processing_failed', 'review_overdue',
+          'source_changed', 'item_excluded'}
+ALERT_EVENTS = {'upload_failed', 'sensitive_flagged', 'processing_failed', 'review_overdue', 'source_changed'}
 
 class OperationError(ValueError):
     pass

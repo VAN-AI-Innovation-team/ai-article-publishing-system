@@ -144,3 +144,11 @@ td { white-space: nowrap; }
   .timeline li { grid-template-columns: 1fr; gap: 0; }
   .pair { grid-template-columns: 1fr; gap: 0; }
 }
+
+.flash.warn { background: var(--wait-bg); color: var(--wait); }
+.intake { margin: 0 0 14px; }
+.where { color: var(--soft); font-size: 14px; font-weight: 400; white-space: nowrap; }
+.facts .cite, .why .cite { color: var(--soft); font-size: 14px; margin: 4px 0 0; }
+.why { margin: 6px 0 0; display: grid; gap: 6px; }
+.why li { padding: 0 0 0 12px; border: 0; border-left: 3px solid currentColor; font-size: 15px; }
+.why p { color: var(--ink); margin: 2px 0 0; font-size: 14px; }

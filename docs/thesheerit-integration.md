@@ -41,7 +41,7 @@ class DraftTransport(Protocol):
 | `status` | 항상 `draft` |
 | `origin` | 항상 `auto` |
 
-데모의 분류 번호 9001~9004와 `예시-` 분류 이름은 가짜입니다.
+데모의 분류 번호 9001~9005는 가짜이고, 분류 이름은 편집부가 확정하기 전의 예시입니다.
 
 ## The Sheerit 팀에 물어볼 것
 

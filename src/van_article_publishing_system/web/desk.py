@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
+from threading import Lock
 
 from issue11_editorial_review.editorial_review.service import Article, ReviewError
+from van_article_publishing_system.collection.handoff import CollectedItem
+from van_article_publishing_system.collection.storage import StorageError
 from van_article_publishing_system.editorial.persistent_review import SQLiteReviewService
-from van_article_publishing_system.editorial.review_query import EditorialError, utc_now
+from van_article_publishing_system.editorial.review_query import EditorialError, Evidence, utc_now
 from van_article_publishing_system.editorial.workspace import Workspace
 from van_article_publishing_system.operations.alerts import MockNotifier, dispatch_alerts
 from van_article_publishing_system.operations.metrics import Metrics
@@ -16,10 +20,12 @@ from van_article_publishing_system.publishing.draft_upload import (
     DraftReceipt, DraftUploader, TransportError, UploadError,
 )
 from van_article_publishing_system.publishing.metadata import Metadata
-from van_article_publishing_system.web.pipeline import FIELDS, CollectedItem, Pipeline, ProcessingError
+from van_article_publishing_system.verification.models import FIELDS
+from van_article_publishing_system.web.pipeline import Checked, Excluded, NewsPipeline, ProcessingError
 
 # Demo placeholders, NOT real CMS sections. The CMS owner must supply the real mapping.
-DEMO_SECTIONS = {"예시-사회": 9001, "예시-경제": 9002, "예시-국제": 9003, "예시-문화": 9004}
+# The names are lane B's sample categories (config/ai_processing/categories.yaml).
+DEMO_SECTIONS = {"경제·산업": 9001, "정치·정책": 9002, "사회": 9003, "과학·기술": 9004, "문화·스포츠": 9005}
 ROLES = {"editor": "데모 편집자", "approver": "데모 승인자"}
 CMS_MODES = ("ok", "authentication", "no_response")
 OPEN = ("pending_review", "editing")
@@ -63,54 +69,163 @@ class StoredMockCms:
 
 
 class EditorDesk:
-    def __init__(self, db_path: str | Path, pipeline: Pipeline):
+    def __init__(self, db_path: str | Path, pipeline: NewsPipeline):
         self.pipeline = pipeline
         self.ws = Workspace(SQLiteReviewService(db_path), db_path)
         self.cms = StoredMockCms(self.ws)
         self.uploader = DraftUploader(self.ws, self.cms, DEMO_SECTIONS)
         self.metrics = Metrics(self.ws)
         self.notifier = MockNotifier()
+        self.intake_lock = Lock()
+        self.last_intake: dict | None = None
         with closing(self.ws.connect()) as db, db:
-            db.execute("""CREATE TABLE IF NOT EXISTS source_items (
-                article_id TEXT PRIMARY KEY, data TEXT NOT NULL)""")
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS source_items (
+                article_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS source_updates (
+                article_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS desk_notes (
+                article_id TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL,
+                PRIMARY KEY(article_id, revision));
+            """)
 
     # --- intake ---
 
-    def run_intake(self) -> tuple[int, int]:
-        """Turn new items into drafts. One bad item never stops the others."""
-        added = failed = 0
-        with self.ws.lock:
-            known = set(self.ws.ids())
-            for item in self.pipeline.collect():
-                if item.item_id in known:
-                    continue
-                self._save_item(item)
+    def run_intake(self) -> dict:
+        """Collect once and turn new items into drafts. One bad item never stops the others."""
+        if not self.intake_lock.acquire(blocking=False):
+            raise DeskError("지금 새 기사를 확인하는 중입니다. 잠시 뒤 목록을 새로 열어 주세요.")
+        try:
+            self.ws.review.drop_unregistered(self.ws.ids())  # left by a crash during intake
+            collected = self.pipeline.collect()
+            drafted = failed = excluded = changed = 0
+            for item in collected.items:
                 try:
-                    draft = self.pipeline.process(item)
-                    if not all(getattr(draft, name).strip() for name in FIELDS):
-                        raise ProcessingError("incomplete_draft")
-                    self.ws.submit(Article(item.item_id, *(getattr(draft, n) for n in FIELDS)),
-                                   evidence=draft.evidence)
-                    added += 1
+                    if self.exists(item.item_id):
+                        changed += self._source_changed(item)
+                    else:
+                        outcome = self._draft(item)
+                        drafted += outcome == "drafted"
+                        excluded += outcome == "excluded"
+                        failed += outcome == "failed"
                 except Exception as exc:
                     failed += 1
-                    code = exc.code if isinstance(exc, ProcessingError) else "unexpected"
-                    past = self.ws.audit.history(item.item_id)
-                    if not past or past[-1]["error_type"] != code:
-                        self.ws.audit.record(item.item_id, "processing_failed", outcome="failure",
-                                             error_type=code, error_message="Draft was not created")
+                    self._processing_failed(item.item_id, exc)
+            if collected.error:
+                print(f"[수집 오류] {collected.error}")
+            self.last_intake = {
+                "at": utc_now(), "drafted": drafted, "failed": failed, "excluded": excluded,
+                "changed": changed, "known": collected.duplicate, "skipped": collected.skipped, "error": bool(collected.error),
+                "failed_sources": collected.failed_sources}
             self._deliver_alerts()
-        return added, failed
+            return self.last_intake
+        finally:
+            self.intake_lock.release()
+
+    def _draft(self, item: CollectedItem) -> str:
+        try:
+            draft = self.pipeline.process(item)
+        except Excluded as exc:
+            self._save_item(item)
+            self._save_notes(item.item_id, 0, {"excluded": str(exc)})
+            past = self.ws.audit.history(item.item_id)
+            if past and past[-1]["event_type"] == "item_excluded":
+                return "excluded before"
+            self.ws.audit.record(item.item_id, "item_excluded")
+            return "excluded"
+        except Exception as exc:
+            self._save_item(item)
+            self._processing_failed(item.item_id, exc)
+            return "failed"
+        with self.ws.lock:
+            self._save_item(item)
+            if not all(draft.fields[name].strip() for name in FIELDS):
+                self._processing_failed(item.item_id, ProcessingError("incomplete_draft"))
+                return "failed"
+            self._save_notes(item.item_id, 0, draft.notes)
+            self._save_notes(item.item_id, 1, draft.checked.report)
+            self.ws.submit(Article(item.item_id, *(draft.fields[n] for n in FIELDS)),
+                           evidence=draft.checked.evidence)
+        return "drafted"
+
+    def _processing_failed(self, item_id: str, exc: Exception):
+        code = exc.code if isinstance(exc, ProcessingError) else "unexpected"
+        past = self.ws.audit.history(item_id)
+        if not past or past[-1]["error_type"] != code:
+            self.ws.audit.record(item_id, "processing_failed", outcome="failure",
+                                 error_type=code, error_message="Draft was not created")
+
+    # --- source changed after the draft was made ---
+
+    def _source_changed(self, item: CollectedItem) -> bool:
+        """An outlet corrected its article: earlier checks and approvals no longer count."""
+        def content(i):
+            return (i.title, i.body_text, i.published_at, i.original_url, i.source_name)
+        with self.ws.lock:
+            waiting = self.pending_source(item.item_id)
+            old = waiting or self.item(item.item_id)
+            is_new = not old or content(old) != content(item)
+            if not is_new and waiting is None:
+                return False
+            if is_new:
+                with closing(self.ws.connect()) as db, db:
+                    db.execute("INSERT OR REPLACE INTO source_updates VALUES (?, ?)",
+                               (item.item_id, json.dumps(asdict(item))))
+                article = self.ws.review.get(item.item_id)
+                self.ws.audit.record(item.item_id, "source_changed",
+                                     evidence_ref=f"revision:{article.revision}")
+            receipt = self.uploader.receipt(item.item_id)
+            if receipt and receipt["state"] in ("succeeded", "failed", "uncertain", "reserved"):
+                return is_new  # shown to the editor; the text already left or may have left
+            self._apply_source(item)
+            return True
+
+    def _apply_source(self, item: CollectedItem):
+        """Every step leaves the article blocked if the program stops in between."""
+        article = self.ws.review.get(item.item_id)
+        if article.status == "approved":
+            metadata = self.ws.metadata(article.id, article.revision)
+            article = self.ws.review.reopen(article.id, "자동", "원문이 바뀜")
+            if metadata:
+                self.ws.set_metadata(article.id, article.revision, metadata, actor="자동", role="editor")
+        elif article.status in OPEN:
+            self.ws.set_evidence(article.id, Evidence(article.revision), actor="자동", role="editor")
+        self._save_item(item)
+        with closing(self.ws.connect()) as db, db:
+            db.execute("DELETE FROM source_updates WHERE article_id=?", (item.item_id,))
+        if article.status in OPEN:
+            try:
+                self.recheck(article.id, article.revision, "editor")
+            except DeskError:
+                pass  # recorded as a failure; the article stays blocked
+
+    def pending_source(self, article_id: str) -> CollectedItem | None:
+        return self._stored_item("source_updates", article_id)
+
+    def item(self, article_id: str) -> CollectedItem | None:
+        return self._stored_item("source_items", article_id)
+
+    def _stored_item(self, table: str, article_id: str) -> CollectedItem | None:
+        with closing(self.ws.connect()) as db:
+            row = db.execute(f"SELECT data FROM {table} WHERE article_id=?", (article_id,)).fetchone()
+        return CollectedItem(**json.loads(row[0])) if row else None
 
     def _save_item(self, item: CollectedItem):
         with closing(self.ws.connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO source_items VALUES (?, ?)",
                        (item.item_id, json.dumps(asdict(item))))
 
-    def item(self, article_id: str) -> CollectedItem | None:
+    def _save_notes(self, article_id: str, revision: int, data: dict):
+        with closing(self.ws.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO desk_notes VALUES (?, ?, ?)",
+                       (article_id, revision, json.dumps(data)))
+
+    def notes(self, article_id: str, revision: int = 0) -> dict:
+        """Display data only: ``revision`` 0 is about the item, others explain that check."""
         with closing(self.ws.connect()) as db:
-            row = db.execute("SELECT data FROM source_items WHERE article_id=?", (article_id,)).fetchone()
-        return CollectedItem(**json.loads(row[0])) if row else None
+            row = db.execute("SELECT data FROM desk_notes WHERE article_id=? AND revision=?",
+                             (article_id, revision)).fetchone()
+        return json.loads(row[0]) if row else {}
 
     def _deliver_alerts(self):
         dispatch_alerts(self.ws.audit, self.notifier)
@@ -129,13 +244,39 @@ class EditorDesk:
             detail.update(
                 item=self.item(article_id), receipt=receipt,
                 state=self._state(article, receipt),
-                problems=self._problems(detail),
+                source_changed=self.pending_source(article_id) is not None,
+                notes=self.notes(article_id),
+                report=self.notes(article_id, article.revision) if detail["sources"] else {},
+                created_at=self._created(article_id),
                 events=self.ws.audit.history(article_id),
                 unresolved=bool(receipt and receipt["state"] in ("failed", "uncertain", "reserved")),
                 sent=bool(receipt and receipt["state"] == "succeeded"),
                 can_send=article.status == "approved" and (current is None or current["state"] == "released"),
             )
+            detail["problems"] = self._problems(detail)
             return detail
+
+    def _created(self, article_id: str) -> str:
+        with closing(self.ws.connect()) as db:
+            return db.execute("SELECT created_at FROM editorial_intake WHERE article_id=?",
+                              (article_id,)).fetchone()[0]
+
+    def sources(self) -> list[dict] | None:
+        try:
+            return self.pipeline.sources()
+        except (StorageError, sqlite3.Error, OSError):
+            return None  # review must keep working without the collection store
+
+    def related(self, article_id: str) -> list[dict] | None:
+        """Suggestions from collection, with our own state where we have that article."""
+        try:
+            found = self.pipeline.related(article_id)
+        except (StorageError, sqlite3.Error, OSError):
+            return None
+        for other in found:
+            other["state"] = (self.view(other["item_id"])["state"]
+                              if self.exists(other["item_id"]) else None)
+        return found
 
     @staticmethod
     def _state(article, receipt) -> str:
@@ -149,12 +290,14 @@ class EditorDesk:
     def _problems(detail) -> list[str]:
         """Every reason this version cannot be approved or sent, in plain words."""
         found = []
+        if detail["source_changed"]:
+            found.append("초안을 만든 뒤 원문이 바뀌었습니다. ‘새 기사 확인’을 눌러 새 원문과 다시 대조하세요.")
         errors = sum(s == "error" for s in detail["fact_statuses"])
         checks = sum(s == "needs_review" for s in detail["fact_statuses"])
         if errors:
-            found.append(f"원문과 맞지 않는 항목이 {errors}건 있습니다. 초안을 고치고 저장하세요.")
+            found.append(f"원문과 다른 문장이 {errors}개 있습니다. 초안을 고치고 저장하세요.")
         if checks:
-            found.append(f"근거가 부족해 확인이 필요한 항목이 {checks}건 있습니다.")
+            found.append(f"자동으로 확인하지 못한 문장이나 항목이 {checks}개 있습니다. 원문 표현에 맞게 고치면 풀릴 수 있습니다.")
         if not detail["sources"]:
             found.append("이 버전은 아직 원문과 대조하지 않았습니다.")
         elif not detail["facts"]:
@@ -234,15 +377,19 @@ class EditorDesk:
             if item is None:
                 raise DeskError("원문이 없어 대조할 수 없습니다.")
             try:
-                evidence = self.pipeline.verify(item, {n: getattr(article, n) for n in FIELDS}, revision)
+                checked = self.pipeline.verify(item, {n: getattr(article, n) for n in FIELDS}, revision)
+                if not isinstance(checked, Checked) or checked.evidence.revision != revision:
+                    raise ProcessingError("verification")
             except Exception as exc:
                 code = exc.code if isinstance(exc, ProcessingError) else "verification"
+                self.ws.set_evidence(article_id, Evidence(revision), actor=ROLES[role], role=role)
                 self.ws.audit.record(article_id, "processing_failed", outcome="failure", error_type=code,
                                      error_message="Verification did not finish",
                                      evidence_ref=f"revision:{revision}")
                 self._deliver_alerts()
                 raise DeskError("내용은 저장했지만 원문 대조에 실패했습니다. ‘다시 대조’를 눌러 주세요.") from None
-            self.ws.set_evidence(article_id, evidence, actor=ROLES[role], role=role)
+            self._save_notes(article_id, revision, checked.report)
+            self.ws.set_evidence(article_id, checked.evidence, actor=ROLES[role], role=role)
 
     def approve(self, article_id: str, revision: int, role: str):
         with self.ws.lock:

@@ -9,10 +9,10 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
-from issue11_editorial_review.editorial_review.service import Article, ReviewEvent, ReviewService
+from issue11_editorial_review.editorial_review.service import Article, ReviewError, ReviewEvent, ReviewService
 
 
 class SQLiteReviewService(ReviewService):
@@ -54,6 +54,26 @@ class SQLiteReviewService(ReviewService):
             except sqlite3.Error:
                 del self._articles[article.id]
                 raise
+
+    def drop_unregistered(self, registered):
+        """Remove articles whose intake stopped halfway, so that they can be submitted again."""
+        with self._lock:
+            for article_id in set(self._articles) - set(registered):
+                with closing(self._connect()) as db, db:
+                    db.execute("DELETE FROM review_articles WHERE article_id=?", (article_id,))
+                del self._articles[article_id]
+
+    def reopen(self, article_id: str, actor: str, reason: str) -> Article:
+        """Withdraw an approval without changing the text, for example when the source changed.
+
+        The new revision has no evidence, so it cannot be sent until it is checked again.
+        """
+        with self._lock:
+            before = self.get(article_id)
+            if before.status != "approved":
+                raise ReviewError("Only an approved article can be reopened")
+            after = replace(before, status="editing", revision=before.revision + 1, approved_revision=None)
+            return self._record(before, after, "reopen", actor, reason)
 
     def _record(self, before, after, action, actor, reason=None):
         super()._record(before, after, action, actor, reason)

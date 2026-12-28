@@ -28,15 +28,16 @@ def main(argv=None) -> int:
         raise
 
     args.data.mkdir(parents=True, exist_ok=True)
-    database = args.data / "editor-demo.sqlite"
+    database = args.data / "news-demo.sqlite"
     if args.reset:
         try:
-            database.unlink(missing_ok=True)
+            for name in ("news-demo.sqlite", "collection.sqlite", "collection.sqlite.lock", "ai-results.sqlite"):
+                (args.data / name).unlink(missing_ok=True)
         except PermissionError:
             print("데모가 이미 켜져 있습니다. 먼저 끄고 다시 해 주세요.")
             return 1
-    desk = EditorDesk(database, build_pipeline())
-    desk.run_intake()
+    desk = EditorDesk(database, build_pipeline(args.data))
+    result = desk.run_intake()
     server = None
     for port in ([args.port] if args.port == 0 else range(args.port, args.port + 10)):
         try:
@@ -47,6 +48,8 @@ def main(argv=None) -> int:
     if server is None:
         print("쓸 수 있는 포트가 없습니다. --port 로 다른 번호를 지정해 주세요.")
         return 1
+    print(f"수집 결과: 새 초안 {result['drafted']}건, 이미 받은 기사 {result['known']}건, "
+          f"실패한 수집처 {', '.join(result['failed_sources']) or '없음'}")
     print(f"기사 검수 데모: {server.url}\n끄려면 이 창에서 Ctrl+C를 누르세요.", flush=True)
     if not args.no_open:
         webbrowser.open(server.url)

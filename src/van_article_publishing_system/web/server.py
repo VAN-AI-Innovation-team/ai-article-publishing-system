@@ -15,9 +15,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from issue11_editorial_review.editorial_review.service import ReviewError
+from van_article_publishing_system.verification.models import FIELDS
 from van_article_publishing_system.web import pages
 from van_article_publishing_system.web.desk import CMS_MODES, ROLES, Conflict, DeskError, EditorDesk
-from van_article_publishing_system.web.pipeline import FIELDS
 
 HOST = "127.0.0.1"
 MAX_BODY = 1_000_000
@@ -138,14 +138,14 @@ class Handler(BaseHTTPRequestHandler):
             tab = query.get("tab", "waiting")
             if tab not in dict(pages.TABS):
                 tab = "waiting"
-            self._page("검수 목록", pages.listing(page, desk.views(), tab), path="/", notice=notice)
+            self._page("검수 목록", pages.listing(page, desk.views(), tab, desk.last_intake), path="/", notice=notice)
         elif parts.path == "/article":
             self._article(self._known(query.get("id", "")), notice=notice, edit=query.get("edit") == "1")
         elif parts.path == "/cms":
             self._page("모의 CMS", pages.cms(page, desk.cms.drafts(), desk.cms.mode), path="/cms", notice=notice)
         elif parts.path == "/history":
             content = pages.history(page, desk.ws.audit.failures(), desk.ws.audit.recent(50),
-                                    len(desk.notifier.delivered), self._title, desk.exists)
+                                    len(desk.notifier.delivered), self._title, desk.exists, desk.sources())
             self._page("기록·실패", content, path="/history", notice=notice)
         elif parts.path == "/metrics":
             rows = [(self._title(i), desk.metrics.article(i)) for i in desk.ws.ids()]
@@ -167,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _article(self, article_id: str, *, status=200, notice="", error="", **options):
         view = self.server.desk.view(article_id)
-        self._page(view["article"].title, pages.article(self._context(), view, **options),
+        self._page(view["article"].title, pages.article(self._context(), view, related=self.server.desk.related(article_id), **options),
                    status=status, notice=notice, error=error, article_id=article_id)
 
     # --- POST ---
@@ -210,7 +210,10 @@ class Handler(BaseHTTPRequestHandler):
                 back = pages.link(form["id"])
             self._redirect(back, "role", (("Set-Cookie", f"demo_role={role}; Path=/; HttpOnly; SameSite=Strict"),))
         elif path == "/intake":
-            desk.run_intake()
+            try:
+                desk.run_intake()
+            except DeskError as exc:
+                raise Refused(409, str(exc)) from None
             self._redirect("/", "intake")
         elif path == "/cms-mode":
             if form.get("mode") not in CMS_MODES:
