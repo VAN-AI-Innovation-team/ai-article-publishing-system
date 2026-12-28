@@ -14,7 +14,7 @@
 | `feed_url` | 문자열 또는 `null` | RSS 피드의 절대 HTTP(S) URL(사용자 정보·공백·제어문자 불가). 수집 방식이 `rss`인 출처를 활성화하려면 필수 |
 | `source_type` | 문자열 | 출처 유형. 초기 목록은 `foreign_media` 또는 `domestic_press_release` |
 | `region_language` | 문자열 | 기획 목록의 국가·언어 또는 기관 유형 |
-| `collection_method` | 문자열 또는 `null` | 설정된 경우 `rss` 또는 `api` |
+| `collection_method` | 문자열 또는 `null` | 설정된 경우 `rss`, `api`, `listing` 중 하나. `listing`은 [수집 파이프라인](collection-pipeline.md) 설정이 필요함 |
 | `priority` | 정수 또는 `null` | 설정된 경우 1, 2, 3 중 하나 |
 | `poll_interval_seconds` | 양의 정수 또는 `null` | 출처별 수집 간격(초). 값만 저장하며 스케줄링하지 않음 |
 | `active` | 불리언 | 출처를 사용하도록 켜거나 끄는 값 |
