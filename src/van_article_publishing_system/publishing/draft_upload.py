@@ -115,11 +115,17 @@ class DraftUploader:
                         raise UploadError("Approved payload differs from recorded attempt")
                     if previous["state"] == "succeeded":
                         return DraftReceipt(previous["cms_article_id"], simulated=bool(previous["simulated"]))
-                    raise UploadError("Prior attempt requires reconciliation; no automatic retry")
-                db.execute("""INSERT INTO draft_receipts
-                    (article_id, revision, idempotency_key, payload_hash, state, attempted_at)
-                    VALUES (?, ?, ?, ?, 'reserved', ?)""",
-                    (article_id, expected_revision, key, digest, utc_now()))
+                    if previous["state"] != "released":
+                        raise UploadError("Prior attempt requires reconciliation; no automatic retry")
+                    # A person confirmed nothing was created: retry with the same key.
+                    db.execute("""UPDATE draft_receipts SET state='reserved', attempted_at=?,
+                        finished_at=NULL, error_type=NULL WHERE article_id=? AND revision=?""",
+                        (utc_now(), article_id, expected_revision))
+                else:
+                    db.execute("""INSERT INTO draft_receipts
+                        (article_id, revision, idempotency_key, payload_hash, state, attempted_at)
+                        VALUES (?, ?, ?, ?, 'reserved', ?)""",
+                        (article_id, expected_revision, key, digest, utc_now()))
             ref = f"revision:{expected_revision}"
             ws.audit.record(article_id, "upload_attempt", actor_id=actor, outcome="pending", evidence_ref=ref)
             try:
@@ -149,3 +155,45 @@ class DraftUploader:
                     (reply.cms_article_id, int(reply.simulated), utc_now(), article_id, expected_revision))
             ws.audit.record(article_id, "upload_succeeded", actor_id=actor, evidence_ref=ref)
             return reply
+
+
+    def receipt(self, article_id: str) -> dict | None:
+        """Latest recorded attempt for an article, in any state."""
+        with closing(self.workspace.connect()) as db:
+            row = db.execute("""SELECT * FROM draft_receipts WHERE article_id=?
+                ORDER BY revision DESC LIMIT 1""", (article_id,)).fetchone()
+        return dict(row) if row else None
+
+    def reconcile(self, article_id: str, revision: int, *, actor: str, role: str,
+                  existing: DraftReceipt | None):
+        """Record what a person found in the CMS after an unsuccessful attempt.
+
+        ``existing`` is the draft they found, or None when they confirmed that no
+        draft was created; only then may the same revision be sent again.
+        """
+        ws = self.workspace
+        with ws.lock:
+            if not actor or role != "approver":
+                raise UploadError("Approver permission required")
+            if existing is not None and (
+                    not isinstance(existing.cms_article_id, str)
+                    or not existing.cms_article_id.strip() or len(existing.cms_article_id) > 200
+                    or existing.status != "draft"):
+                raise UploadError("CMS draft identifier required")
+            with closing(ws.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT state FROM draft_receipts WHERE article_id=? AND revision=?",
+                                 (article_id, revision)).fetchone()
+                if row is None or row["state"] not in ("failed", "uncertain", "reserved"):
+                    raise UploadError("No unresolved attempt to reconcile")
+                if existing is None:
+                    db.execute("""UPDATE draft_receipts SET state='released', finished_at=?
+                        WHERE article_id=? AND revision=?""", (utc_now(), article_id, revision))
+                else:
+                    db.execute("""UPDATE draft_receipts SET state='succeeded', cms_article_id=?,
+                        simulated=?, finished_at=?, error_type=NULL
+                        WHERE article_id=? AND revision=?""",
+                        (existing.cms_article_id.strip(), int(existing.simulated), utc_now(),
+                         article_id, revision))
+            ws.audit.record(article_id, "upload_reconciled", actor_id=actor,
+                            evidence_ref=f"revision:{revision}")

@@ -1,0 +1,26 @@
+# [샘플] 기사 작성 가이드. 분량·문체·참고 자료 모두 편집부 확정 전 예시.
+# 적용 순서: default → type:<유형> → category:<분야>. 분량은 나중 값이 우선, 지침은 누적.
+# references에는 실제 기자·매체 이름을 넣지 않음. 편집부가 제공하면 교체.
+confirmed: false
+sections:
+  default:
+    title_max_chars: 40
+    lead_sentences: 1
+    body_max_sentences: 8
+    summary_sentences: 2
+    instructions:
+      - "[샘플] 평서형 '-다'체로 쓴다."
+      - "[샘플] 한 문장에 한 가지 사실만 담는다."
+    references:
+      - name: "[자리표시] 레퍼런스 기사"
+        note: "편집부 제공 예정"
+  type:press_release:
+    instructions:
+      - "[샘플] 홍보 문구를 빼고 발표 주체를 밝힌다."
+  type:foreign_adaptation:
+    instructions:
+      - "[샘플] 원 매체 이름을 본문에 밝힌다."
+  category:economy:
+    title_max_chars: 35
+    instructions:
+      - "[샘플] 금액에는 단위와 기준 시점을 함께 쓴다."

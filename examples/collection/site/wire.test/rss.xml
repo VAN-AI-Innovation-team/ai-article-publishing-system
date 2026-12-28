@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>예시통신 (가상 데이터)</title>
+    <item>
+      <title>[속보] 예시전자, 가상시에 배터리 공장 신설 계획 발표</title>
+      <link>http://wire.test/news/1001?utm_source=rss</link>
+      <guid isPermaLink="false">wire-1001</guid>
+      <pubDate>Mon, 21 Dec 2026 01:00:00 GMT</pubDate>
+      <author>홍예시 기자</author>
+      <description>예시전자가 배터리 공장 신설 계획을 발표했다.</description>
+      <content:encoded>&lt;p&gt;예시전자가 21일 가상시에 배터리 공장을 신설한다고 발표했다.&lt;/p&gt;&lt;p&gt;투자 규모는 1200억 원이며 2028년 가동이 목표다. 이 기사는 시험용 가상 데이터다.&lt;/p&gt;</content:encoded>
+    </item>
+    <item>
+      <title>예시전자 배터리 공장 가상시 착공</title>
+      <link>http://wire.test/news/1044</link>
+      <guid isPermaLink="false">wire-1044</guid>
+      <pubDate>Fri, 25 Dec 2026 02:30:00 GMT</pubDate>
+      <description>신설 계획 발표 나흘 만에 착공식이 열렸다.</description>
+      <content:encoded>&lt;p&gt;예시전자가 25일 가상시 배터리 공장 착공식을 열었다. 투자 규모는 1300억 원으로 늘었다. 이 기사는 시험용 가상 데이터다.&lt;/p&gt;</content:encoded>
+    </item>
+  </channel>
+</rss>

@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import yaml
 
 
-SUPPORTED_COLLECTION_METHODS = frozenset({"rss", "api"})
+SUPPORTED_COLLECTION_METHODS = frozenset({"rss", "api", "listing"})
 SUPPORTED_PRIORITIES = frozenset({1, 2, 3})
 _SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _SOURCE_FIELDS = frozenset(

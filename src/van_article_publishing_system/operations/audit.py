@@ -10,8 +10,10 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-EVENTS = {'review_requested', 'edited', 'approved', 'rejected', 'upload_attempt', 'upload_succeeded', 'upload_failed', 'sensitive_flagged'}
-ALERT_EVENTS = {'upload_failed', 'sensitive_flagged'}
+EVENTS = {'review_requested', 'edited', 'approved', 'rejected', 'upload_attempt', 'upload_succeeded', 'upload_failed', 'sensitive_flagged',
+          'upload_reconciled', 'processing_failed', 'review_overdue',
+          'source_changed', 'item_excluded'}
+ALERT_EVENTS = {'upload_failed', 'sensitive_flagged', 'processing_failed', 'review_overdue', 'source_changed'}
 
 class OperationError(ValueError):
     pass
@@ -74,6 +76,19 @@ class OperationsStore:
     def history(self, article_id: str) -> list[dict]:
         with closing(self._connect()) as db, db:
             rows = db.execute('SELECT * FROM events WHERE article_id=? ORDER BY id', (article_id,)).fetchall()
+            return [dict(row) for row in rows]
+
+    def recent(self, limit: int = 200) -> list[dict]:
+        """Newest events first, across all articles."""
+        with closing(self._connect()) as db, db:
+            rows = db.execute('SELECT * FROM events ORDER BY id DESC LIMIT ?', (limit,)).fetchall()
+            return [dict(row) for row in rows]
+
+    def failures(self, limit: int = 200) -> list[dict]:
+        """Failed work, newest first, with the related article and classified cause."""
+        with closing(self._connect()) as db, db:
+            rows = db.execute("""SELECT * FROM events WHERE outcome='failure'
+                ORDER BY id DESC LIMIT ?""", (limit,)).fetchall()
             return [dict(row) for row in rows]
 
     def pending_alerts(self) -> list[dict]:

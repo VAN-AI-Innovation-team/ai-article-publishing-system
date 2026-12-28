@@ -21,6 +21,30 @@
 
 초기 구현 언어는 Python입니다. 배포 대상과 The Sheerit 연동 방식은 운영환경 및 CMS 규격 확인 후 결정합니다.
 
+## 편집자 화면 데모 실행
+
+지어낸 예시 매체에서 기사를 수집해 초안 작성, 원문 대조, 검수, 승인, 모의 CMS 초안 전달까지 이어서 해 볼 수 있습니다. 인터넷에 접속하지 않습니다. AI가 연결되어 있지 않아 초안은 원문 문장을 골라 옮긴 것입니다.
+
+1. [uv](https://docs.astral.sh/uv/getting-started/installation/)를 설치합니다. 필요한 Python은 uv가 준비합니다.
+2. 저장소 폴더에서 실행합니다. macOS 터미널과 Windows PowerShell에서 명령이 같습니다.
+
+```
+uv run demo.py
+```
+
+브라우저가 자동으로 열립니다. 열리지 않으면 터미널에 나온 주소를 여세요. 끄려면 `Ctrl+C`를 누릅니다.
+처음 상태로 되돌리려면 데모를 끈 뒤 `uv run demo.py --reset`을 실행합니다.
+
+- [따라 해 보기와 연결 구조](docs/editor-demo.md)
+- [수집](docs/collection-pipeline.md), [AI 처리와 대조](docs/ai-processing.md)
+- [The Sheerit 연동 접점과 확인할 질문](docs/thesheerit-integration.md)
+
+전체 테스트:
+
+```
+uv run --no-project --python 3.12 --with-editable ".[dev]" pytest -q
+```
+
 ## 출처 등록부
 출처 설정은 [`config/sources.yaml`](config/sources.yaml)의 데이터로 관리합니다. 기획안에 있는 외신 179개 항목(고유 매체 152곳)과 국내 보도자료 출처 157곳을 초기 목록으로 등록했습니다. 코드를 수정하지 않고 이 파일에 출처 항목을 추가·수정·비활성화할 수 있습니다.
 The Sheerit 연동 출처 3곳(IPARK현대산업개발, 연합뉴스, SBS 뉴스)을 추가해 현재 총 339개 항목을 관리합니다.
@@ -60,7 +84,8 @@ src/van_article_publishing_system/
 ├── processing/
 ├── editorial/
 ├── publishing/
-└── operations/
+├── operations/
+└── web/
 ```
 
 | 패키지 | 담당 기능 |
@@ -71,6 +96,7 @@ src/van_article_publishing_system/
 | `editorial` | 기사 검토, 편집 및 승인 관리 |
 | `publishing` | 승인된 기사의 외부 플랫폼 발행 |
 | `operations` | 실행 이력, 오류 및 운영 관리 |
+| `web` | 로컬 편집자 화면 데모 |
 
 ### 패키지 관리 원칙
 

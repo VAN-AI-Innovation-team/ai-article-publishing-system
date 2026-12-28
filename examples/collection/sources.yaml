@@ -1,0 +1,45 @@
+# 가상의 출처입니다. .test 는 실제로 존재할 수 없는 예약 도메인이며 실제 매체와 무관합니다.
+sources:
+  - &base
+    id: "EX-WIRE"
+    name: "예시통신"
+    url: "http://wire.test/"
+    feed_url: "http://wire.test/rss.xml"
+    source_type: "foreign_media"
+    region_language: "예시 · 한국어"
+    collection_method: "rss"
+    priority: 1
+    poll_interval_seconds: 60
+    active: true
+    approved: true
+    usage_terms_confirmed: true
+  - <<: *base
+    id: "EX-TIMES"
+    name: "예시타임스"
+    url: "http://times.test/"
+    feed_url: "http://times.test/rss.xml"
+    priority: 2
+  - <<: *base
+    id: "EX-AGENCY"
+    name: "예시산업청"
+    url: "http://agency.test/"
+    feed_url: null
+    source_type: "domestic_press_release"
+    collection_method: "listing"
+    priority: 2
+  # 피드 파일이 없어 실패합니다. 한 곳이 실패해도 나머지가 계속되는지 보여 줍니다.
+  - <<: *base
+    id: "EX-BROKEN"
+    name: "예시 장애 매체"
+    url: "http://wire.test/"
+    feed_url: "http://wire.test/missing.xml"
+    priority: 3
+  # 아래 두 곳은 요청하지 않습니다.
+  - <<: *base
+    id: "EX-TERMS"
+    name: "예시 이용조건 미확인 매체"
+    usage_terms_confirmed: false
+  - <<: *base
+    id: "EX-OFF"
+    name: "예시 비활성 매체"
+    active: false

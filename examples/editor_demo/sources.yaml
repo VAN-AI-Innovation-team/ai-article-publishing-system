@@ -1,0 +1,32 @@
+# 모두 지어낸 출처입니다. .test 는 실제로 존재할 수 없는 예약 도메인입니다.
+sources:
+  - &base
+    id: "DEMO-WIRE"
+    name: "가상 예시통신"
+    url: "http://wire.test/"
+    feed_url: "http://wire.test/rss.xml"
+    source_type: "foreign_media"
+    region_language: "예시"
+    collection_method: "rss"
+    priority: 1
+    poll_interval_seconds: 1  # 데모에서 바로 다시 수집해 보기 위한 값
+    active: true
+    approved: true
+    usage_terms_confirmed: true
+  - <<: *base
+    id: "DEMO-DAILY"
+    name: "가상 예시일보"
+    url: "http://daily.test/"
+    feed_url: "http://daily.test/rss.xml"
+  - <<: *base
+    id: "DEMO-CITY"
+    name: "가상 해오름시청"
+    url: "http://city.test/"
+    feed_url: null
+    source_type: "domestic_press_release"
+    collection_method: "listing"
+  # 피드 파일이 없어 항상 실패합니다. 한 곳이 실패해도 나머지는 계속되는지 보여 줍니다.
+  - <<: *base
+    id: "DEMO-DOWN"
+    name: "가상 장애 매체"
+    feed_url: "http://wire.test/missing.xml"
