@@ -17,9 +17,10 @@ from van_article_publishing_system.generation.providers import (
 )
 from van_article_publishing_system.generation.store import ResultStore
 from van_article_publishing_system.processing.normalization import normalize_feed_item
+from van_article_publishing_system.verification.entities import organisations, people
 from van_article_publishing_system.verification.expressions import load_expressions
 from van_article_publishing_system.verification.extract import (
-    figures, organisations, people, quotes, sentences, split_josa,
+    figures, quotes, sentences, split_josa,
 )
 from van_article_publishing_system.verification.models import Draft
 from van_article_publishing_system.verification.names import NameDictionary, NameEntry

@@ -6,7 +6,8 @@ import re
 
 from ..verification.config import Lexicon
 from ..verification.checks import injection_matches
-from ..verification.extract import SUBJECT, figures, organisations, people, quotes, sentences, words
+from ..verification.entities import organisations, people, without_legal_form
+from ..verification.extract import SUBJECT, figures, quotes, sentences, words
 from ..verification.models import SourceDocument, Span
 from ..verification.names import NameDictionary
 
@@ -64,6 +65,8 @@ def split_document(document: SourceDocument, lexicon: Lexicon) -> tuple[Sentence
 def extract_facts(document: SourceDocument, lexicon: Lexicon, names: NameDictionary) -> FactSheet:
     """Every fact keeps the exact source range it was read from."""
     parts, facts = split_document(document, lexicon), []
+    # A name shown with a title once is recognised in the other sentences too.
+    known = tuple(p for s in parts for p in people(s.span.text, lexicon) if p.certain or p.value[1])
     for sentence in parts:
         text, base = sentence.span.text, sentence.span.start
 
@@ -71,18 +74,18 @@ def extract_facts(document: SourceDocument, lexicon: Lexicon, names: NameDiction
             facts.append(Fact(kind, text[start:end], sentence.id,
                               Span(sentence.span.part, base + start, base + end, text[start:end]), detail))
 
-        persons = people(text, lexicon)
+        persons = people(text, lexicon, known)
         groups = organisations(text, lexicon, names.names("organisation"))
         for token in persons:
-            add("person", token.start, token.end, title=token.value[1])
-        known = [m for m in names.find(text, names.names("person"))
+            add("person", token.start, token.end, title=token.value[1], certain=token.certain)
+        listed = [m for m in names.find(text, names.names("person"))
                  if not any(p.start <= m.start("name") < p.end for p in persons)]
-        for match in known:
-            add("person", *match.span("name"), title="")
+        for match in listed:
+            add("person", *match.span("name"), title="", certain=True)
         for token in groups:
-            entry = names.lookup(token.text)
+            entry = names.lookup(token.text) or names.lookup(without_legal_form(token.text, lexicon))
             add("organisation", token.start, token.end,
-                standard=entry[0].canonical if len(entry) == 1 else token.text)
+                standard=entry[0].canonical if len(entry) == 1 else token.text, certain=token.certain)
         for token in figures(text):
             if token.kind == "number":
                 value, unit, marks = token.value
@@ -95,7 +98,7 @@ def extract_facts(document: SourceDocument, lexicon: Lexicon, names: NameDiction
         for token in quotes(text):
             if token.value == ("double",):
                 add("quote", token.start, token.end, quote=token.text)
-        actors = [t.text for t in (*persons, *groups)]
+        actors = [t.text for t in (*persons, *groups) if t.certain]
         actors += [stem for stem, josa, _, _ in words(text) if josa in SUBJECT][:1]
         if sentence.span.part == "body" and actors and _EVENT_END.search(text):
             add("event", 0, len(text), actor=actors[0])

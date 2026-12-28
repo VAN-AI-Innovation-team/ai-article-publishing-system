@@ -1,4 +1,4 @@
-"""Find numbers, dates, quotes, people and organisations in Korean news text.
+"""Find numbers, dates, quotes, sentences and words in Korean news text.
 
 Regular expressions and word lists only: no model, no network. Offsets always
 refer to the text passed in. English numbers and dates are recognised so that a
@@ -9,8 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 import re
-
-from .config import Lexicon
 
 HANGUL = "가-힣"
 JOSA = ("으로부터", "에게서", "이라고", "에서는", "에서도", "으로는", "이라는", "까지", "부터", "에게", "께서",
@@ -55,6 +53,7 @@ class Token:
     text: str
     value: tuple = ()
     josa: str = ""
+    certain: bool = True  # False: show to a person, never call it a contradiction
 
 
 # --- quotes -----------------------------------------------------------------
@@ -119,7 +118,7 @@ def _dates(text: str, taken: list[tuple[int, int]]) -> list[Token]:
     found = []
     for pattern, order in _DATE_PATTERNS:
         for match in pattern.finditer(text):
-            if _overlaps(match.span(), taken):
+            if overlaps(match.span(), taken):
                 continue
             parts = {"y": None, "m": None, "d": None}
             for key, raw in zip(order, match.groups()):
@@ -145,7 +144,7 @@ def _dates(text: str, taken: list[tuple[int, int]]) -> list[Token]:
 def _times(text: str, taken: list[tuple[int, int]]) -> list[Token]:
     found = []
     for match in _TIME.finditer(text):
-        if _overlaps(match.span(), taken):
+        if overlaps(match.span(), taken):
             continue
         half, hour, minute, ban, hour24, minute24 = match.groups()
         h = int(hour or hour24)
@@ -241,7 +240,7 @@ def _numbers(text: str, taken: list[tuple[int, int]]) -> list[Token]:
     found = []
     for match in _NUMBER.finditer(text):
         start, end = match.start("num"), match.end()
-        if _overlaps((start, end), taken):
+        if overlaps((start, end), taken):
             continue
         unit = _UNITS.get(match["unit"] or "", "")
         # "5G", "3D": part of a name, compared as a word instead.
@@ -260,7 +259,7 @@ def _numbers(text: str, taken: list[tuple[int, int]]) -> list[Token]:
         taken.append((begin, end))
     for pattern, native in ((_NATIVE_RE, True), (_SINO_RE, False)):
         for match in pattern.finditer(text):
-            if _overlaps(match.span(), taken):
+            if overlaps(match.span(), taken):
                 continue
             if native:
                 value = Decimal((10 if match[1] else 0) + _NATIVE[match[2]])
@@ -274,7 +273,7 @@ def _numbers(text: str, taken: list[tuple[int, int]]) -> list[Token]:
     return found
 
 
-def _overlaps(span: tuple[int, int], taken: list[tuple[int, int]]) -> bool:
+def overlaps(span: tuple[int, int], taken: list[tuple[int, int]]) -> bool:
     return any(span[0] < end and start < span[1] for start, end in taken)
 
 
@@ -283,68 +282,6 @@ def figures(text: str) -> list[Token]:
     taken: list[tuple[int, int]] = []
     found = _dates(text, taken) + _times(text, taken)
     return sorted(found + _numbers(text, taken), key=lambda t: t.start)
-
-
-# --- people and organisations -----------------------------------------------------
-
-_SURNAMES = ("김이박최정강조윤장임한오서신권황안송류유전홍고문양손배백허남심노하곽성차주우구민진지엄채원천"
-             "방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용")
-_COMPOUND = "남궁|황보|제갈|선우|독고|사공"
-_GIVEN = rf"(?:(?:{_COMPOUND})[{HANGUL}]{{1,2}}|[{_SURNAMES}][{HANGUL}]{{1,2}})"
-
-
-def people(text: str, lexicon: Lexicon) -> list[Token]:
-    """Names next to a job title: "김가나 대표", "대표 김가나", "김 대표".
-
-    ``value`` is ``(name, title)``; a one-syllable name is a surname only.
-    Names without a title are not detected here (the word check covers them).
-    """
-    titles = "|".join(map(re.escape, lexicon.titles))
-    end = rf"(?P<josa>{'|'.join(JOSA)}|측은|측이)?(?![{HANGUL}])"
-    patterns = (
-        rf"(?<![{HANGUL}])(?P<name>{_GIVEN})\s?(?:\(\d+\)\s?)?(?P<title>{titles}){end}",
-        rf"(?<![{HANGUL}])(?P<name>[{_SURNAMES}])\s(?P<title>{titles}){end}",
-        rf"(?P<title>{titles})\s(?P<name>[{_SURNAMES}][{HANGUL}]{{2}})(?:\(\d+\))?{end}",
-        # "김가나 예시전자 대표": one organisation word between name and title
-        rf"(?<![{HANGUL}])(?P<name>[{_SURNAMES}][{HANGUL}]{{2}})\s[{HANGUL}A-Za-z0-9]{{2,15}}\s"
-        rf"(?P<title>{titles}){end}",
-    )
-    found: list[Token] = []
-    taken: list[tuple[int, int]] = []
-    for index, pattern in enumerate(patterns):
-        for match in re.finditer(pattern, text):
-            name = match["name"]
-            if (_overlaps(match.span("name"), taken) or name in lexicon.not_people
-                    or split_josa(name)[0] in lexicon.not_people
-                    or (index == 3 and split_josa(name)[1] not in ("", "나", "로", "만"))
-                    or (index == 1 and name in "전현")
-                    or any(name.endswith(s) for s in lexicon.org_suffixes if len(s) > 1)):
-                continue
-            taken.append(match.span("name"))
-            found.append(Token("person", *match.span("name"), name,
-                               (name, match["title"]), match["josa"] or ""))
-    return sorted(found, key=lambda t: t.start)
-
-
-def organisations(text: str, lexicon: Lexicon, names: tuple[str, ...] = ()) -> list[Token]:
-    """Known organisation names, then words ending in an organisation suffix."""
-    found: list[Token] = []
-    taken: list[tuple[int, int]] = []
-    end = rf"(?P<josa>{'|'.join(JOSA)}|측)?(?![{HANGUL}A-Za-z0-9])"
-    patterns = []
-    if names:
-        listed = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
-        patterns.append(rf"(?<![{HANGUL}A-Za-z0-9])(?P<name>{listed}){end}")
-    suffixes = "|".join(map(re.escape, lexicon.org_suffixes))
-    patterns.append(rf"(?<![{HANGUL}A-Za-z0-9])(?P<name>[{HANGUL}A-Za-z0-9·&]{{2,15}}?(?:{suffixes})){end}")
-    for pattern in patterns:
-        for match in re.finditer(pattern, text):
-            name = match["name"]
-            if _overlaps(match.span("name"), taken) or name in lexicon.not_orgs:
-                continue
-            taken.append(match.span("name"))
-            found.append(Token("org", *match.span("name"), name, (name,), match["josa"] or ""))
-    return sorted(found, key=lambda t: t.start)
 
 
 # --- sentences and words -------------------------------------------------------------
@@ -402,4 +339,6 @@ def is_korean(text: str) -> bool:
     letters = re.findall(rf"[{HANGUL}]|[A-Za-z]", text)
     korean = sum(1 for c in letters if not c.isascii())
     # A Hangul syllable carries about as much text as two Latin letters.
-    return bool(letters) and korean * 2 >= len(letters) - korean
+    # "Acme Corporation은 Bluefin Bank를 인수한다." is Korean despite the long Latin names.
+    return bool(letters) and (korean * 2 >= len(letters) - korean
+                              or bool(re.search(rf"[{HANGUL}]다[.!?\"”']*\s*$", text)))

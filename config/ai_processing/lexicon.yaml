@@ -65,7 +65,10 @@ org_suffixes:
   - 청
 
 # 성씨로 시작하지만 사람 이름이 아닌 말. 오탐이 나오면 추가.
-not_people: [신임, 전임, 현직, 공동, 한국, 정부, 현지, 이날, 이번, 지난, 주요, 유명, 전국, 국내, 민간, 이후, 이사회, 이번에, 전체, 공식, 최고, 최대, 최초, 양사, 여야, 우리, 이어, 오전, 오후, 오늘, 주식, 부동산, 노동, 문화, 금융]
+not_people: [신임, 전임, 현직, 공동, 한국, 정부, 현지, 이날, 이번, 지난, 주요, 유명, 전국, 국내, 민간, 이후, 이사회, 이번에, 전체, 공식, 최고, 최대, 최초, 양사, 여야, 우리, 이어, 오전, 오후, 오늘, 주식, 부동산, 노동, 문화, 금융,
+             주택, 주민, 시민, 국민, 전원, 전부, 임원, 직원, 임원진, 의료진, 경영진, 고령자, 이용객, 관광객, 방문객, 지원, 유가, 유럽,
+             유통, 채권, 원유, 고용, 구인, 주류, 가전, 선물, 공사, 공연, 전시, 연구, 교육, 고교, 여성, 남성, 청년, 노인, 장애인, 소비자,
+             전기, 도시, 지방, 지역, 주변, 현장, 이달, 이상, 이하, 전날, 다음, 모두, 여기, 이들, 국제, 해외, 신규, 기존, 최종, 최근, 모든, 이미지, 지시문]
 
 not_orgs: [일부, 전부, 내부, 외부, 정부, 본부, 간부, 세부, 북부, 남부, 동부, 서부, 중부, 상부, 하부, 여부, 납부, 기부, 공부, 거부, 승부, 대부, 피부, 지부, 학부, 출처, 부처, 대처, 거래처, 근처, 상처, 조처, 요청, 신청, 시청, 초청, 도청, 대부분, 모집공사]
 
@@ -92,7 +95,7 @@ opposites:
   - [합의, 결렬]
 
 # 새 정보로 보지 않는 말
-function_words: [그, 이, 저, 및, 또, 또는, 등, 약, 것, 수, 바, 때, 더, 한편, 이어, 또한, 그리고, 그러나, 하지만, 따르면, 대해, 대한, 통해, 위해, 있다, 있는, 했다, 한다, 이다, 됐다, 된다, 말했다, 밝혔다, 전했다, 설명했다, a, an, the, of, in, "on", at, to, for, and, or, by, with, is, was, are, were, it, its, that, this, he, she, they, said, has, have, had, as, from]
+function_words: [씨, 씨는, 씨가, 씨를, 씨의, 씨에게, 그, 이, 저, 및, 또, 또는, 등, 약, 것, 수, 바, 때, 더, 한편, 이어, 또한, 그리고, 그러나, 하지만, 따르면, 대해, 대한, 통해, 위해, 있다, 있는, 했다, 한다, 이다, 됐다, 된다, 말했다, 밝혔다, 전했다, 설명했다, a, an, the, of, in, "on", at, to, for, and, or, by, with, is, was, are, were, it, its, that, this, he, she, they, said, has, have, had, as, from]
 
 # 원문에 섞인 지시문으로 의심되는 표현(정규식, 대소문자 무시)
 injection:
@@ -105,3 +108,27 @@ injection:
   - 'system\s*(prompt|message)'
   - 'you\s+are\s+now\b'
   - '</?(system|assistant|user|instructions?)>'
+
+# 이름 옆에 오지만 직함은 아닌 말. 추출에만 사용.
+roles: [배우, 가수, 작가, 시인, 화가, 소설가, 만화가, 연주자, 피아니스트, 성악가, 무용가, 연출가, 건축가, 디자이너, 요리사, 셰프, 아나운서, 앵커, 유튜버, 코치, 심판, 활동가, 평론가, 소방관, 경찰관, 간호사, 의사, 판사, 검사, 교사, 농부, 어민, 상인, 직원, 주민, 시민, 학생, 대학생, 군수, 구청장, 부시장, 사무총장, 관장, 실장, 부장, 차장, 이사, 씨, 군, 양]
+
+# 이름 둘째·셋째 글자로 흔한 음절. 여기 없는 글자가 있으면 이름으로 단정하지 않음.
+name_syllables: [가강건겸경고관광교구국권규균근기길나낙남노누늘다단달담대덕도동두라란람래려련령로록루류륜률리린림마만명모무문미민바방배백범별병보복봉북빈빛사산상새샘서석선설섬성세셈소솔솜송수숙순술슬승시식신실심아안애양언엄여연열엽영예오옥온완용우욱운웅원월유윤율으은을음의이익인일임자잔장재전정제조종주준중지진찬창채천철초춘충치칠탁태택하학한해향헌혁현형혜호홍화환활황회효후훈휘휴희흔흥, 든, 봄, 름]
+
+# 일반 명사 끝에 흔한 음절(이용자, 도서관, 조선소). 직함도 역할도 없이 이 글자로 끝나면 이름 후보에서 뺀다.
+# "이지원"처럼 실제 이름도 빠질 수 있다. 그 경우 검증에서는 '확인되지 않는 표현'으로 잡는다.
+noun_endings: [자원인소관술시세재실생성장금료용적점권기도제식회과화물비구국단력계사부론률량감망층품전지]
+
+# 영어 기사용 목록. 고유한 인물·기관 이름이 아니라 일반적인 단어와 흔한 이름만 둔다.
+english:
+  titles: [prime minister, vice president, chief executive officer, chief executive, managing director, attorney general, secretary general, president, mayor, deputy mayor, governor, minister, secretary, senator, congressman, congresswoman, representative, ambassador, chancellor, chairman, chairwoman, chairperson, chair, ceo, cfo, founder, co-founder, director, manager, professor, judge, justice, captain, colonel, sergeant, officer, sheriff, coach, spokesman, spokeswoman, spokesperson, actor, actress, singer, author, writer, artist, architect, engineer, scientist, researcher, analyst, lawyer, attorney, doctor, reporter, king, queen, prince, princess, pope]
+  courtesy: [mr, mrs, ms, miss, dr, prof, sir]
+  given_names: [James, John, Robert, Michael, William, David, Richard, Joseph, Thomas, Charles, Christopher, Daniel, Matthew, Anthony, Mark, Donald, Steven, Paul, Andrew, Joshua, Kenneth, Kevin, Brian, George, Edward, Ronald, Timothy, Jason, Jeffrey, Ryan, Jacob, Gary, Nicholas, Eric, Jonathan, Stephen, Larry, Justin, Scott, Brandon, Benjamin, Samuel, Gregory, Frank, Alexander, Raymond, Patrick, Jack, Dennis, Jerry, Peter, Henry, Carl, Arthur, Oliver, Adam, Alan, Simon, Hugo, Mary, Patricia, Jennifer, Linda, Elizabeth, Barbara, Susan, Jessica, Sarah, Karen, Lisa, Nancy, Betty, Sandra, Margaret, Ashley, Kimberly, Emily, Donna, Michelle, Carol, Amanda, Melissa, Deborah, Stephanie, Rebecca, Laura, Sharon, Cynthia, Kathleen, Amy, Angela, Anna, Ruth, Brenda, Pamela, Nicole, Katherine, Samantha, Christine, Emma, Catherine, Virginia, Rachel, Janet, Maria, Heather, Diane, Julie, Joyce, Victoria, Kelly, Christina, Joan, Evelyn, Olivia, Judith, Martha, Andrea, Hannah, Jacqueline, Gloria, Teresa, Sara, Janice, Julia, Grace, Judy, Theresa, Charlotte, Jane, Alice, Helen, Clara, Nora, Elena, Sophia, Jordan]
+  org_suffixes: [Holdings, Group, Bank, University, College, Institute, Foundation, Association, Ministry, Agency, Commission, Committee, Council, Department, Authority, Bureau, Federation, Union, Party, Partners, Electronics, Industries, Airlines, Motors, Pharmaceuticals, Technologies, Systems, Laboratories, Hospital, Police, Bank]
+  legal_suffixes: [Corporation, Corp, Incorporated, Inc, Limited, Ltd, LLC, Company, Co, PLC]
+  org_heads: [University, Ministry, Department, Bank, Institute, Office, Bureau, Federation, Association, College]
+  # 이 낱말이 들어 있으면 사람 이름으로 보지 않음: 지명·시설·제품·행사·달·요일
+  not_names: [River, Lake, Mount, Mountain, Valley, Bay, Beach, Island, Sea, Ocean, Park, Garden, Street, Road, Avenue, Boulevard, Lane, Bridge, Square, Plaza, Station, Airport, Port, Harbor, Terminal, Tower, Hall, Stadium, Museum, Hotel, Library, Theater, Theatre, Center, Centre, School, Church, City, County, State, States, Kingdom, Republic, North, South, East, West, New, Great, Grand, Saint, San, Los, Fort, House, Phone, Watch, Pro, Max, Plus, Mini, Tablet, Edition, Model, Series, Festival, Awards, Award, Cup, Games, Day, War, Act, Bill, Treaty, Agreement, Summit, Olympics, League, January, February, March, April, May, June, July, August, September, October, November, December, Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday]
+  # 문장 첫머리라서 대문자로 쓴 말
+  openers: [The, A, An, In, "On", At, By, For, From, With, To, Of, As, If, After, Before, During, While, When, Where, Since, Until, Under, Over, And, But, Or, So, Yet, This, That, These, Those, It, Its, He, She, They, We, You, I, His, Her, Their, Our, Many, Some, All, Most, "No", Not, However, Meanwhile, Also, Then, Now, Today, Yesterday, Tomorrow, Last, Next, Local, Former, Acting, There, Here, What, Who, Why, How, According, Residents, Officials]
+  speech: [said, says, told, added, announced, wrote, warned, argued, explained, "noted", asked, denied]
