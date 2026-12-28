@@ -13,22 +13,24 @@ from van_article_publishing_system.collection.handoff import CollectedItem
 from van_article_publishing_system.collection.storage import StorageError
 from van_article_publishing_system.editorial.persistent_review import SQLiteReviewService
 from van_article_publishing_system.editorial.review_query import EditorialError, Evidence, utc_now
-from van_article_publishing_system.editorial.workspace import Workspace
-from van_article_publishing_system.operations.alerts import MockNotifier, dispatch_alerts
+from van_article_publishing_system.editorial.workspace import OPEN, Workspace
+from van_article_publishing_system.operations.alerts import (
+    CHANNELS, AlertSettings, dispatch_alerts, flag_overdue_reviews, load_alert_settings, recent_alerts,
+)
 from van_article_publishing_system.operations.metrics import Metrics
 from van_article_publishing_system.publishing.draft_upload import (
     DraftReceipt, DraftUploader, TransportError, UploadError,
 )
 from van_article_publishing_system.publishing.metadata import Metadata
 from van_article_publishing_system.verification.models import FIELDS
-from van_article_publishing_system.web.pipeline import Checked, Excluded, NewsPipeline, ProcessingError
+from van_article_publishing_system.web.pipeline import ROOT, Checked, Excluded, NewsPipeline, ProcessingError
 
 # Demo placeholders, NOT real CMS sections. The CMS owner must supply the real mapping.
 # The names are lane B's sample categories (config/ai_processing/categories.yaml).
 DEMO_SECTIONS = {"경제·산업": 9001, "정치·정책": 9002, "사회": 9003, "과학·기술": 9004, "문화·스포츠": 9005}
 ROLES = {"editor": "데모 편집자", "approver": "데모 승인자"}
 CMS_MODES = ("ok", "authentication", "no_response")
-OPEN = ("pending_review", "editing")
+ALERTS = ROOT / "config" / "alerts.yaml"
 
 
 class DeskError(Exception):
@@ -69,13 +71,16 @@ class StoredMockCms:
 
 
 class EditorDesk:
-    def __init__(self, db_path: str | Path, pipeline: NewsPipeline):
+    def __init__(self, db_path: str | Path, pipeline: NewsPipeline,
+                 alerts: AlertSettings | None = None):
         self.pipeline = pipeline
+        self.alerts = alerts or load_alert_settings(ALERTS)
         self.ws = Workspace(SQLiteReviewService(db_path), db_path)
         self.cms = StoredMockCms(self.ws)
         self.uploader = DraftUploader(self.ws, self.cms, DEMO_SECTIONS)
         self.metrics = Metrics(self.ws)
-        self.notifier = MockNotifier()
+        self.notifier = CHANNELS[self.alerts.channel]()
+        self.alerts_checked_at: str | None = None
         self.intake_lock = Lock()
         self.last_intake: dict | None = None
         with closing(self.ws.connect()) as db, db:
@@ -227,8 +232,50 @@ class EditorDesk:
                              (article_id, revision)).fetchone()
         return json.loads(row[0]) if row else {}
 
+    # --- alerts ---
+
     def _deliver_alerts(self):
-        dispatch_alerts(self.ws.audit, self.notifier)
+        with self.ws.lock:  # two deliveries at once would hand over the same alert twice
+            dispatch_alerts(self.ws.audit, self.notifier)
+
+    def check_alerts(self) -> int:
+        """Called by the timer in ``__main__``, never by a page."""
+        with self.ws.lock:
+            flagged = flag_overdue_reviews(self.ws, self.alerts.review_wait_hours)
+            self._deliver_alerts()
+            self.alerts_checked_at = utc_now()
+            return flagged
+
+    def recent_alerts(self) -> tuple[list[dict], int]:
+        """Alerts for the operations screen, each with its revision and the article's state now."""
+        with self.ws.lock:
+            rows, total = recent_alerts(self.ws)
+            for row in rows:
+                kind, _, number = (row["evidence_ref"] or "").partition(":")
+                known = self.exists(row["article_id"])
+                row["revision"] = int(number) if known and kind == "revision" and number.isdecimal() else None
+                row["state"] = self.view(row["article_id"])["state"] if known else None
+            return rows, total
+
+    def evidence_view(self, article_id: str, revision: int) -> dict | None:
+        """One version with its check results, also after newer versions exist."""
+        with self.ws.lock:
+            current = self.ws.review.get(article_id)
+            versions = {a.revision: a for h in self.ws.review.history(article_id) for a in (h.before, h.after)}
+            article = versions.get(revision, current)
+            if article.revision != revision:
+                return None
+            checks = [c for c in self.ws.checks(article_id) if c["revision"] == revision]
+            # A result can be cleared later, for example when the source changed.
+            facts = checks[-1]["evidence"].facts if checks else ()
+            return {
+                "article": article, "current": current.revision, "item": self.item(article_id),
+                "facts": facts, "fact_statuses": tuple(f.effective_status for f in facts),
+                "report": self.notes(article_id, revision) if facts else {},
+                "checks": [c for c in self.metrics.checks(article_id) if c["revision"] == revision],
+                "source_changed": any(x["event_type"] == "source_changed"
+                                      for x in self.ws.audit.history(article_id)),
+            }
 
     # --- reading ---
 
@@ -247,7 +294,8 @@ class EditorDesk:
                 source_changed=self.pending_source(article_id) is not None,
                 notes=self.notes(article_id),
                 report=self.notes(article_id, article.revision) if detail["sources"] else {},
-                created_at=self._created(article_id),
+                waiting_since=self.ws.waiting_since(article_id),
+                checks=self.metrics.checks(article_id),
                 events=self.ws.audit.history(article_id),
                 unresolved=bool(receipt and receipt["state"] in ("failed", "uncertain", "reserved")),
                 sent=bool(receipt and receipt["state"] == "succeeded"),
@@ -255,11 +303,6 @@ class EditorDesk:
             )
             detail["problems"] = self._problems(detail)
             return detail
-
-    def _created(self, article_id: str) -> str:
-        with closing(self.ws.connect()) as db:
-            return db.execute("SELECT created_at FROM editorial_intake WHERE article_id=?",
-                              (article_id,)).fetchone()[0]
 
     def sources(self) -> list[dict] | None:
         try:
@@ -454,5 +497,10 @@ class EditorDesk:
                 raise DeskError("확인할 전달 기록이 없습니다.") from None
 
     def flag(self, article_id: str, role: str):
-        self.ws.flag_sensitive(article_id, actor=ROLES[role], role=role)
-        self._deliver_alerts()
+        with self.ws.lock:
+            ref = f"revision:{self.ws.review.get(article_id).revision}"
+            if any(x["event_type"] == "sensitive_flagged" and x["evidence_ref"] == ref
+                   for x in self.ws.audit.history(article_id)):
+                return  # a second click must not raise a second alert
+            self.ws.flag_sensitive(article_id, actor=ROLES[role], role=role)
+            self._deliver_alerts()

@@ -152,3 +152,5 @@ td { white-space: nowrap; }
 .why { margin: 6px 0 0; display: grid; gap: 6px; }
 .why li { padding: 0 0 0 12px; border: 0; border-left: 3px solid currentColor; font-size: 15px; }
 .why p { color: var(--ink); margin: 2px 0 0; font-size: 14px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.timeline .meta { margin-top: 4px; }

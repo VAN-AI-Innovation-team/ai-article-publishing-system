@@ -89,7 +89,7 @@ with TemporaryDirectory() as directory:
   credentials or article text. Outbox events are local; no notifications are sent.
   Intake evidence and metadata are separate local records and may be sensitive.
 - Metrics use locally recorded intake/review/attempt/receipt times, current
-  verification errors, and revision-linked CMS identifiers. Edit rate = articles
+  verification errors, every completed check per revision (`verification_history`), and revision-linked CMS identifiers. Edit rate = articles
   edited at least once / registered articles. Approval/rejection rates use decision
   events (including repeated reviews). A missing denominator yields null. Traffic
   snapshots are explicitly supplied by an authorized adapter, never estimated.
