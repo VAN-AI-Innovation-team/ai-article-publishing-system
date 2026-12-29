@@ -229,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
             desk.cms.mode = form["mode"]
             self._redirect("/cms", "mode")
         elif path in ("/save", "/approve", "/reject", "/send", "/recheck", "/flag", "/reconcile",
-                      "/selection", "/translation", "/reopen"):
+                      "/selection", "/translation", "/reopen", "/conversion"):
             self._change(path, form)
         else:
             raise Refused(404, "없는 기능입니다.")
@@ -248,8 +248,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/save":
                 if not complete:
                     raise Refused(400, "잘못된 요청입니다.")
-                desk.save(article_id, revision, self.role, fields, typed["category"].strip(), typed["tags"])
+                desk.save(article_id, revision, self.role, fields, typed["category"].strip(), typed["tags"], token)
                 code = "saved"
+            elif path == "/conversion":
+                desk.convert(article_id, revision, self.role, token, form)
+                code = "converted"
             elif path == "/selection":
                 desk.select(article_id, revision, self.role, token, reason, form)
                 code = "selected"
