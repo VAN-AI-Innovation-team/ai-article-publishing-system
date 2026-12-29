@@ -8,16 +8,19 @@ import json
 import logging
 from urllib.parse import urlsplit
 
-from ..verification.checks import verify_draft
+from ..verification.checks import MAX_CITED_SPANS, verify_draft
 from ..verification.config import Lexicon, load_lexicon
 from ..verification.expressions import ExpressionRules, check_expressions, load_expressions
-from ..verification.extract import is_korean, unbalanced_quotes
+from ..verification.extract import is_korean, sentences, unbalanced_quotes
 from ..verification.models import FIELDS, Claim, Draft, Finding, Report, SourceDocument
 from ..verification.names import NameChange, NameDictionary, load_names
 from . import adapter
 from .classify import CategoryRules, Classification, classify, load_categories
 from .facts import FactSheet, extract_facts
-from .providers import REVIEW_FIELDS, DraftProvider, DraftRequest, ExtractiveProvider, ProviderError
+from .providers import (
+    REVIEW_FIELDS, DraftProvider, DraftRequest, ExtractiveProvider, OllamaProvider, ProviderError,
+    response_object,
+)
 from .style import Style, StyleGuide, check_style, load_style_guide
 
 logger = logging.getLogger(__name__)
@@ -129,19 +132,23 @@ def parse_output(raw: str, sheet: FactSheet) -> Draft:
     return _parse_response(raw, sheet)[0]
 
 
-def _parse_response(raw: str, sheet: FactSheet) -> tuple[Draft, dict[str, list[str]]]:
+def _parse_response(raw: str, sheet: FactSheet, *, strict: bool = False) -> tuple[Draft, dict[str, list[str]]]:
     """Strictly validate provider JSON; anything unexpected raises ProviderError.
 
-    Unknown sentence ids are kept on the claim so that the checker can report them.
+    Legacy providers retain unknown ids for the checker. Local models must
+    return complete notes and usable citations before we register a draft.
     """
     if not isinstance(raw, str) or len(raw) > MAX_OUTPUT_CHARS:
         raise ProviderError("응답이 문자열이 아니거나 너무 깁니다.")
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=response_object)
+        json.dumps(data, ensure_ascii=False).encode()  # reject unpaired surrogate escapes
     except (ValueError, RecursionError) as exc:
         raise ProviderError("응답이 올바른 JSON이 아닙니다.") from exc
     if not isinstance(data, dict) or set(data) not in (set(FIELDS), {*FIELDS, "review"}):
         raise ProviderError("응답의 항목이 title, lead, body, summary와 다릅니다.")
+    if strict and "review" not in data:
+        raise ProviderError("내부 검수 메모 항목이 빠졌습니다.")
     # Existing providers return only the article. Never flatten notes into any claim.
     review = data.get("review", {key: [] for key in REVIEW_FIELDS})
     if (not isinstance(review, dict) or set(review) != set(REVIEW_FIELDS)
@@ -149,7 +156,7 @@ def _parse_response(raw: str, sheet: FactSheet) -> tuple[Draft, dict[str, list[s
                    or not all(isinstance(s, str) and s.strip() and len(s) <= MAX_SENTENCE_CHARS for s in rows)
                    for rows in review.values())):
         raise ProviderError("검수 메모의 형식이 다릅니다.")
-    spans = {s.id: s.span for s in sheet.sentences}
+    spans = {s.id: s.span for s in sheet.sentences if not strict or not s.suspicious}
     claims = []
     for name in FIELDS:
         rows = data[name]
@@ -165,6 +172,11 @@ def _parse_response(raw: str, sheet: FactSheet) -> tuple[Draft, dict[str, list[s
                     or not all(isinstance(s, str) for s in row["sources"])):
                 raise ProviderError(f"{name} 문장의 형식이 다릅니다.")
             ids = tuple(dict.fromkeys(row["sources"]))
+            if strict:
+                if not 1 <= len(ids) <= MAX_CITED_SPANS or not all(i in spans for i in ids):
+                    raise ProviderError(f"{name} 문장의 원문 근거가 없거나 유효하지 않습니다.")
+                if not row["text"].isprintable() or len(sentences(row["text"])) != 1:
+                    raise ProviderError(f"{name} 문장을 하나씩 구분해야 합니다.")
             claims.append(Claim(name, row["text"].strip(),
                                 tuple(spans[i] for i in ids if i in spans),
                                 tuple(i for i in ids if i not in spans)))
@@ -186,7 +198,7 @@ def process(document: SourceDocument, settings: Settings,
     draft, changes, extra, review = None, [], list(restrictions), {}
     try:
         raw = provider.generate(DraftRequest(sheet, style, kind.category, kind.article_type, kind))
-        draft, review = _parse_response(raw, sheet)
+        draft, review = _parse_response(raw, sheet, strict=isinstance(provider, OllamaProvider))
     except Exception as exc:  # any provider failure must end in review, not in a crash
         reason = str(exc) if isinstance(exc, ProviderError) else type(exc).__name__
         logger.warning("Draft generation failed for %s: %s", document.item_id, type(exc).__name__)

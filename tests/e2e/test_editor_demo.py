@@ -490,6 +490,90 @@ def test_failed_or_malformed_ai_result_keeps_the_item_for_later(tmp_path, site, 
     assert collect_again(desk)["drafted"] == 6
 
 
+@pytest.mark.parametrize("foreign", [True, False], ids=["adaptation", "release"])
+def test_local_model_failure_retry_restart_and_review(tmp_path, monkeypatch, foreign):
+    model = "fixture:small"
+    pipeline = build_pipeline(tmp_path, ollama_model=model)
+    desk = EditorDesk(tmp_path / "news-demo.sqlite", pipeline)
+    item = CollectedItem("local", "fixture", "합성", "http://wire.test/bus", "2026-01-01T09:00:00+09:00",
+                         "Library opening" if foreign else "버스 36대 도입",
+                         "The library opened today. The city opened the library today." if foreign
+                         else "버스 36대를 도입한다. 버스 36대를 도입한다.", True,
+                         source_type="foreign_media" if foreign else "domestic_press_release")
+    pipeline.collect = lambda: Collected((item,))
+    texts = (["도서관 개관", "도서관이 오늘 문을 열었다.", "시가 오늘 도서관을 개방했다.", "오늘 도서관이 문을 열었다."]
+             if foreign else [item.title, *["버스 36대를 도입한다."] * 3])
+    output = {k: [{"text": text, "sources": [source]}]
+              for k, text, source in zip(chain.FIELDS, texts, ["t0", "s1", "s2", "s1"])}
+    output["review"] = {"unverified": ["내부 <확인>"], "notation_exceptions": ["약칭 제외"]}
+    calls = []
+
+    def respond(path, **params):
+        if path == "/api/show":
+            return {"details": {"format": "gguf"}, "model_info": {"general.architecture": "fixture"}}
+        calls.append(params)
+        return {"model": model, "done": True, "done_reason": "stop",
+                "message": {"role": "assistant", "content": json.dumps(output)}}
+
+    monkeypatch.setattr(pipeline.provider, "_post", respond)
+    output["body"][0]["sources"] = []
+    assert desk.run_intake()["failed"] == 1
+    assert not desk.ws.ids() and not desk.cms.drafts()
+    failed = pipeline.results.latest(item.item_id)
+    assert not failed["claims"] and failed["status"] != "normal"
+    server = serve(desk)
+    try:
+        web = Browser(server)
+        assert "초안을 만들지 못했습니다" in web.get("/history")
+        output["body"][0]["sources"] = ["s2"]
+        assert web.post("/intake")[0] == 303
+        assert "최초 초안 · 로컬 AI · Ollama fixture:small" in web.get("/")
+        assert len(calls) == 2
+        system, user = calls[-1]["messages"]
+        assert ("원 매체" if foreign else "발표 기관") in system["content"]
+        assert json.loads(user["content"])["source_sentences"][0]["text"] == item.title
+    finally:
+        stop(server)
+
+    # Restart offline. Never relabel the original or infer a new span for an unchanged claim.
+    desk = open_desk(tmp_path)
+    desk.pipeline.collect = lambda: Collected((item,))
+    assert desk.run_intake()["drafted"] == 0
+    saved = desk.pipeline.results.latest("local")
+    assert saved["provider"] == "ollama:fixture:small" and saved["review"] == output["review"]
+    assert all(c["spans"] for c in saved["claims"])
+    assert list(saved["article"].values()) == texts
+    assert desk.view("local")["state"] == "waiting"
+    server = serve(desk)
+    try:
+        web = Browser(server)
+        page = web.get("/article?id=local")
+        assert "최초 초안 · 로컬 AI · Ollama fixture:small" in page
+        assert "일부러 틀리게" not in page and "내부 &lt;확인&gt;" in page and "약칭 제외" in page
+        assert "대조한 원문" in page and "사실 카드" in page
+        assert web.post("/recheck", **fields(server, "local"))[0] == 303
+        assert desk.view("local")["report"]["claims"][2]["spans"] == saved["claims"][2]["spans"]
+        assert web.post("/save", **fields(server, "local"))[0] == 303
+        assert select_article(server, web, "local")[0] == 303
+        if foreign:
+            web.role("approver")
+            assert web.post("/approve", **fields(server, "local"))[0] == 422
+            web.role("editor")
+            for i in range(4):
+                assert web.post("/translation", id="local", revision=1, index=i, reason="합성 원문 확인",
+                                review_token=desk.view("local")["review_token"])[0] == 303
+        web.role("approver")
+        assert send(server, web, "local") == 422
+        assert web.post("/approve", **fields(server, "local"))[0] == 303
+        assert not desk.cms.drafts()
+        assert send(server, web, "local") == 303
+        payload = desk.cms.drafts()[0]["payload"]
+        assert payload["status"] == "draft" and payload["body"] == texts[2]
+        assert all(note not in str(payload) for note in ("내부", "약칭 제외", "fixture:small"))
+    finally:
+        stop(server)
+
+
 def test_restart_in_the_middle_of_everything(tmp_path, site, monkeypatch):
     desk = open_desk(tmp_path)
     # 1. Stops while registering a draft: the review record exists, the intake record does not.

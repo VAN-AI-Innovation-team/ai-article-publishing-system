@@ -35,7 +35,7 @@ ERRORS = {
     "unknown": "알 수 없는 오류입니다. 글이 들어갔는지 확인해야 합니다.",
     "empty_source_text": "원문 본문이 비어 있어 초안을 만들지 않았습니다.",
     "no_full_text": "원문 전문을 받지 못해 초안을 만들지 않았습니다. 다음 수집 때 다시 시도합니다.",
-    "generation_failed": "초안을 만들지 못했습니다. 다음 수집 때 다시 시도합니다.",
+    "generation_failed": "초안을 만들지 못했습니다. 생성기 설정과 응답 형식·문장별 근거를 확인하세요. 다음 수집 때 다시 시도합니다.",
     "too_long_to_check": "문장이 너무 많거나 길어 대조하지 못했습니다.",
     "incomplete_draft": "초안에 빠진 항목이 있습니다.",
     "verification": "원문 대조를 끝내지 못했습니다.", "unexpected": "예상하지 못한 오류입니다.",
@@ -142,7 +142,7 @@ class Page:
 <div class="demo"><div class="wrap">연습용 화면입니다. {e(self.pipeline.notice)} 실제 CMS와 연결되어 있지 않습니다.
 역할 버튼은 화면을 시험하기 위한 것이며 <strong>실제 로그인이나 권한 확인이 아닙니다.</strong></div></div>
 <main id="main" class="wrap">{flash}{content}</main>
-<footer class="wrap">초안 만든 방법: {e(self.pipeline.label)}</footer></body></html>"""
+<footer class="wrap">새 초안 설정 · {e(self.pipeline.label)}</footer></body></html>"""
 
 
 # --- list ---
@@ -167,6 +167,16 @@ def _last_intake(last: dict | None) -> str:
     return '<p class="meta intake">' + "".join(f"<span>{p}</span>" for p in parts) + '<a href="/history">자세히</a></p>'
 
 
+def _origin(notes: dict) -> str:
+    """Use the saved provider even if the desk has restarted in a different mode."""
+    provider = notes.get("generation", {}).get("provider")
+    if provider == "extractive-offline":
+        return "원문 발췌 · 예시 오류 포함" if notes.get("planted") else "원문 발췌"
+    if provider and provider.startswith("ollama:"):
+        return f'로컬 AI · Ollama {provider.removeprefix("ollama:")}'
+    return provider or "작성 방식 기록 없음"
+
+
 def listing(page: Page, views: list[dict], tab: str, last: dict | None) -> str:
     counts = {key: sum(v["state"] == key for v in views) for key, _ in TABS}
     counts["all"] = len(views)
@@ -181,7 +191,7 @@ def listing(page: Page, views: list[dict], tab: str, last: dict | None) -> str:
         since = datetime.fromisoformat(v["waiting_since"])
         waited = f'<span>대기 {span((now - since).total_seconds())}</span>' if article.status in OPEN else ""
         rows += f"""<li><a href="{e(link(article.id))}"><span class="row-main"><strong>{e(article.title)}</strong>
-<span class="meta"><span>{e(item.source_name if item else "출처 없음")}</span><span>버전 {article.revision}</span>{waited}</span></span>
+<span class="meta"><span>{e(item.source_name if item else "출처 없음")}</span><span>최초 초안 · {e(_origin(v["notes"]))}</span><span>버전 {article.revision}</span>{waited}</span></span>
 <span class="row-side">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}</span></a></li>"""
     body = f'<ul class="rows">{rows}</ul>' if rows else '<p class="empty">이 목록에는 기사가 없습니다.</p>'
     return f"""<div class="head"><h1>검수 목록</h1>
@@ -668,7 +678,7 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
     flag = '<p class="hint">이 버전은 민감 사안으로 표시되어 있습니다.</p>' if flagged else f"""<form method="post" action="/flag">{page.hidden(id=a.id)}<button class="plain">민감 사안으로 표시</button></form>
 <p class="hint">무엇이 민감 사안인지는 편집팀 기준이 아직 없어 사람이 직접 표시합니다.</p>"""
     return f"""<p class="back"><a href="/">← 검수 목록</a></p>
-<div class="head"><div><h1>{e(a.title)}</h1><p class="meta">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}<span>버전 {a.revision}</span></p>{news}</div>
+<div class="head"><div><h1>{e(a.title)}</h1><p class="meta">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}<span>버전 {a.revision}</span><span>최초 초안 · {e(_origin(notes))}</span></p>{news}</div>
 <p class="jump"><a href="#h-source">원문 ↓</a> <a href="#h-facts">대조 결과 ↓</a> <a href="#decision">결정 ↓</a></p></div>{alert}{kept}
 <div class="cols"><div class="stack"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
 {_guidance(v)}
