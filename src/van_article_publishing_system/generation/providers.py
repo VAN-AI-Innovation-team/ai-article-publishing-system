@@ -7,11 +7,13 @@ the wording. The default provider works offline and only copies source sentences
 from __future__ import annotations
 
 from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
 import json
 import os
+import re
 from typing import Protocol
 
-from ..verification.checks import REFERS_BACK
+from ..verification.checks import MAX_CITED_SPANS, REFERS_BACK
 from ..verification.models import FIELDS
 from .classify import Classification
 from .facts import FactSheet
@@ -38,6 +40,14 @@ OUTPUT_SCHEMA = {
 
 class ProviderError(RuntimeError):
     """A draft could not be produced. The message must not contain secrets."""
+
+
+def response_object(pairs: list[tuple]) -> dict:
+    """Reject ambiguous JSON instead of silently keeping only the last value."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ProviderError("응답에 중복 항목이 있습니다.")
+    return obj
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +130,73 @@ def build_prompt(request: DraftRequest) -> tuple[str, str]:
     return "\n".join(rules), json.dumps(data, ensure_ascii=False)
 
 
+class OllamaProvider:
+    """Use an installed local GGUF model only. No proxy, redirects, pulls or tools."""
+
+    def __init__(self, model: str):
+        if (not re.fullmatch(r"[a-z0-9][a-z0-9._-]*:[a-z0-9][a-z0-9._-]*", model)
+                or "cloud" in model or len(model) > 128):
+            raise ValueError("설치된 로컬 모델을 이름:태그 형식으로 지정하세요.")
+        self.name, self.model = f"ollama:{model}", model
+
+    def _post(self, path: str, **params) -> dict:
+        limit = 2_000_000
+        connection = HTTPConnection("127.0.0.1", 11434, timeout=120)
+        try:
+            body = json.dumps({"model": self.model, **params}, ensure_ascii=False).encode()
+            connection.request("POST", path, body, {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ProviderError("로컬 Ollama와 설치된 모델을 확인하세요.")
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
+                raise ProviderError("로컬 모델 응답이 너무 큽니다.")
+            data = json.loads(raw.decode(), object_pairs_hook=response_object)
+            if not isinstance(data, dict) or "error" in data or "remote_model" in data or "remote_host" in data:
+                raise ProviderError("로컬 모델 응답을 확인할 수 없습니다.")
+            return data
+        except (HTTPException, OSError, ValueError, RecursionError) as exc:
+            raise ProviderError("로컬 Ollama 호출 또는 응답 처리에 실패했습니다.") from exc
+        finally:
+            connection.close()
+
+    def generate(self, request: DraftRequest) -> str:
+        # Check the installed weights before sending any article data, even for aliases.
+        info = self._post("/api/show")
+        details, metadata = info.get("details"), info.get("model_info")
+        if (not isinstance(details, dict) or details.get("format") != "gguf"
+                or not isinstance(metadata, dict) or not metadata.get("general.architecture")):
+            raise ProviderError("로컬 GGUF 모델을 확인할 수 없습니다.")
+        system, user = build_prompt(request)
+        ids = [s.id for s in request.sheet.sentences if not s.suspicious]
+        if not ids:
+            raise ProviderError("활용할 원문 문장이 없습니다.")
+        sentence = {**_SENTENCE, "properties": {
+            "text": {"type": "string"},
+            "sources": {"type": "array", "minItems": 1, "maxItems": MAX_CITED_SPANS,
+                        "items": {"type": "string", "enum": ids}},
+        }}
+        schema = {**OUTPUT_SCHEMA, "properties": {
+            **{f: {"type": "array", "minItems": 1, "items": sentence} for f in FIELDS},
+            "review": OUTPUT_SCHEMA["properties"]["review"],
+        }}
+        system += ("\n한국어 기사로 다시 작성하십시오. JSON만 반환하십시오. title, lead, body, summary는 각각 "
+                   "text(한 문장)와 sources(원문 id 배열)를 가진 객체의 배열입니다. review는 필수입니다. "
+                   "원문에서 미정·미확인이라고 밝힌 사항은 review.unverified에 구체적으로 기록하고 "
+                   "공식 한글 표기가 불명확한 경우 review.notation_exceptions에 사유를 적으십시오.")
+        result = self._post("/api/chat", stream=False, think=False, format=schema,
+                            options={"temperature": 0, "num_predict": 4096},
+                            messages=[{"role": "system", "content": system},
+                                      {"role": "user", "content": user}])
+        message = result.get("message")
+        if (result.get("model") != self.model or result.get("done") is not True
+                or result.get("done_reason") != "stop" or not isinstance(message, dict)
+                or message.get("role") != "assistant" or message.get("tool_calls")
+                or not isinstance(message.get("content"), str)):
+            raise ProviderError("로컬 모델 응답이 올바르게 완료되지 않았습니다.")
+        return message["content"]
+
+
 class AnthropicProvider:
     """Optional paid provider. Sends the source text to an external company.
 
@@ -157,6 +234,8 @@ def provider_from_env(env=None) -> DraftProvider:
     choice = env.get("VAN_DRAFT_PROVIDER", "").strip() or "extractive"
     if choice == "extractive":
         return ExtractiveProvider()
+    if choice == "ollama":
+        return OllamaProvider(env.get("VAN_DRAFT_MODEL", ""))
     if choice != "anthropic":
         raise ValueError(f"Unknown VAN_DRAFT_PROVIDER: {choice}")
     if not env.get("ANTHROPIC_API_KEY"):
