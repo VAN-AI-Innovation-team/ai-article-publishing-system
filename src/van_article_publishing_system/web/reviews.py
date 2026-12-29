@@ -6,15 +6,47 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
+import re
 from secrets import token_hex
 
 from van_article_publishing_system.editorial.review_query import EditorialError, Evidence, utc_now
 from van_article_publishing_system.generation.adapter import document_from_item
+from van_article_publishing_system.generation.facts import review_cues, split_document
 from van_article_publishing_system.processing.candidates import NewsEvidence
 from van_article_publishing_system.publishing.metadata import Metadata
 from van_article_publishing_system.verification import conversions
 from van_article_publishing_system.verification.expressions import check_expressions
 from van_article_publishing_system.verification.models import FIELDS, Claim, Draft, Span
+
+NOTE_LABELS = {"unverified": "미확인 사항", "notation_exceptions": "표기 예외"}
+_NOTE_ID = re.compile(r"(?<![A-Za-z0-9])[st][0-9]+(?![A-Za-z0-9])")
+
+
+def note_context(item, initial, pipeline):
+    """Separate model assertions from independent, non-authoritative cues in the source."""
+    generated = initial.get("generation", {})
+    if not item or not generated.get("provider", "").startswith("ollama:"):
+        return None
+    # A replacement source can reuse sentence IDs. Never associate it with old notes.
+    if initial.get("selection_key") != selection_key(pipeline, item):
+        return None
+    notes = {f"{key}:{index}": (key, text) for key in NOTE_LABELS
+             for index, text in enumerate(generated["review"].get(key, []))}
+    sources, cues = {}, []
+    for sentence in split_document(document_from_item(item), pipeline.settings.lexicon):
+        if sentence.suspicious:
+            continue
+        sources[sentence.id] = sentence.span
+        cues.extend((kind, sentence.id) for kind in review_cues(sentence.span.text))
+    links, misplaced = {}, []
+    for ref, (key, text) in notes.items():
+        ids = list(dict.fromkeys(_NOTE_ID.findall(text)))
+        links[ref] = ids
+        if (any(kind != key for kind in review_cues(text))
+                or any(kind != key and sid in ids for kind, sid in cues)
+                or not re.search(r"[가-힣A-Za-z]", _NOTE_ID.sub("", text))):
+            misplaced.append(ref)
+    return {"notes": notes, "sources": sources, "cues": cues, "misplaced": misplaced, "links": links}
 
 
 def digest(*values) -> str:

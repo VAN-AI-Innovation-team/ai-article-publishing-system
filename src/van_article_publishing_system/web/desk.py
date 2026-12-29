@@ -27,7 +27,8 @@ from van_article_publishing_system.publishing.mock_metadata import DEMO_SECTIONS
 from van_article_publishing_system.verification import conversions
 from van_article_publishing_system.verification.models import FIELDS
 from van_article_publishing_system.web.reviews import (
-    ReviewLog, check_rendered_expressions, checked_report, parse_selection, selection_key, source_key,
+    NOTE_LABELS, ReviewLog, check_rendered_expressions, checked_report, note_context, parse_selection,
+    selection_key, source_key,
 )
 from van_article_publishing_system.web.pipeline import ROOT, Checked, Excluded, NewsPipeline, ProcessingError
 
@@ -340,6 +341,8 @@ class EditorDesk:
             )
             detail["problems"] = self._problems(detail)
             detail["choices"] = self._choices(article, review, detail["item"])
+            if review.current:
+                detail["note_context"] = note_context(detail["item"], detail["notes"], self.pipeline)
             if detail["problems"]:
                 detail["can_send"] = False
             if review.candidate["decision"] == "excluded" and article.status in OPEN:
@@ -626,6 +629,24 @@ class EditorDesk:
         if not reason.strip() or len(reason) > 1000:
             raise DeskError("판단 근거와 사유를 1,000자 이내로 적어 주세요.")
         return article, view["review_state"], view["item"]
+
+    def correct_note(self, article_id, revision, role, token, reason, form):
+        """Append an editorial correction. No change to claims, checks or confirmations."""
+        with self.ws.lock:
+            article, state, item = self._decision_context(article_id, revision, role, token, reason)
+            context = note_context(item, self.notes(article_id), self.pipeline)
+            if not context:
+                raise DeskError("최초 생성 때의 원문과 선별 기준이 유지된 로컬 초안만 정정할 수 있습니다.")
+            ref, kind, sid = form.get("target"), form.get("kind"), form.get("sentence")
+            span = context["sources"].get(sid)
+            if (kind not in NOTE_LABELS or not span or not span.valid_for(document_from_item(item))
+                    or ref != "new" and ref not in context["notes"]):
+                raise DeskError("정정할 메모, 분류와 원문 문장을 선택하세요.")
+            self.reviews.record(article, state, "note", ROLES[role], reason, {
+                "target": ref, "original": context["notes"].get(ref), "kind": kind,
+                "sentence": sid, "span": asdict(span), "source": item.original_url,
+                "source_key": source_key(item),
+            })
 
     def select(self, article_id, revision, role, token, reason, form):
         with self.ws.lock:

@@ -574,6 +574,65 @@ def test_local_model_failure_retry_restart_and_review(tmp_path, monkeypatch, for
         stop(server)
 
 
+def test_model_note_corrections_use_stored_sources_without_clearing_warnings(tmp_path, monkeypatch):
+    pipeline = build_pipeline(tmp_path, ollama_model="fixture:small")
+    item = CollectedItem("notes", "fixture", "합성", "http://wire.test/bus", "2026-10-05T11:00:00+09:00",
+                         "가상 전시", "전시 일정은 미정이다. 작가의 한글 표기는 확인되지 않았다.", True,
+                         source_type="domestic_press_release")
+    pipeline.collect = lambda: Collected((item,))
+    raw = {"unverified": ["한글 표기 미확인", "s99 근거 오류", "s2"], "notation_exceptions": []}
+    output = {field: [{"text": "전시 일정은 미정이다.", "sources": ["s1"]}] for field in chain.FIELDS}
+    output["lead"][0]["text"] = "전시는 2026-10-05에 개막했다."
+    monkeypatch.setattr(pipeline.provider, "generate", lambda req: json.dumps({**output, "review": raw}))
+    desk = EditorDesk(tmp_path / "news-demo.sqlite", pipeline)
+    assert desk.run_intake()["drafted"] == 1
+    original = desk.view("notes")
+    saved = pipeline.results.latest("notes")
+    assert original["verification_status"] == "error"
+    server = serve(desk)
+    try:
+        web = Browser(server)
+        detail = web.get("/article?id=notes")
+        assert "분류 재확인" in detail and "표기 예외 후보 · 연결된 모델 메모 없음" in detail
+        assert "근거 번호 누락 또는 불일치 · s99" in detail and "모델이 지목한 미확인 사항 근거 · s2" in detail
+        assert "내용·분류 재확인 · s2" in detail
+        assert "s1 · 전시 일정은 미정이다." in detail and "s2 · 작가의 한글 표기는" in detail
+        data = dict(id="notes", revision=1, review_token=original["review_token"], sentence="s2",
+                    kind="notation_exceptions", target="unverified:0", reason="표기 예외로 분리 <내부>")
+        for bad in ({"sentence": "unknown"}, {"kind": "approve"}, {"target": "unverified:7"}, {"reason": " "}):
+            assert web.post("/review-note", **{**data, **bad})[0] == 422
+        assert web.post("/review-note", **data, span="신뢰하지 않는 값")[0] == 303
+        assert web.post("/review-note", **data)[0] == 409
+        data.update(review_token=desk.view("notes")["review_token"], sentence="s1", kind="unverified",
+                    target="new", reason="일정 확인 전 보류")
+        assert web.post("/review-note", **data)[0] == 303
+    finally:
+        stop(server)
+    desk = open_desk(tmp_path)
+    current = desk.view("notes")
+    history = current["review_state"].history
+    assert history[0]["data"]["original"] == ["unverified", "한글 표기 미확인"]
+    assert history[0]["data"]["span"]["text"] == "작가의 한글 표기는 확인되지 않았다."
+    assert history[1]["data"]["kind"] == "unverified" and not history[1]["data"]["original"]
+    assert desk.pipeline.results.latest("notes") == saved and current["notes"]["generation"]["review"] == raw
+    assert current["report"] == original["report"] and current["verification_status"] == "error"
+    server = serve(desk)
+    try:
+        web = Browser(server)
+        detail = web.get("/article?id=notes")
+        assert "표기 예외로 분리 &lt;내부&gt;" in detail and "일정 확인 전 보류" in detail
+        assert "신뢰하지 않는 값" not in detail
+        web.role("approver")
+        assert web.post("/approve", **fields(server, "notes"))[0] == 422
+        assert send(server, web, "notes") == 422 and not desk.cms.drafts()
+        desk._source_changed(replace(item, body_text="새 발표 내용이다."))
+        assert 'action="/review-note"' not in web.get("/article?id=notes")
+        data.update(review_token=desk.view("notes")["review_token"])
+        assert web.post("/review-note", **data)[0] == 422
+    finally:
+        stop(server)
+
+
 def test_restart_in_the_middle_of_everything(tmp_path, site, monkeypatch):
     desk = open_desk(tmp_path)
     # 1. Stops while registering a draft: the review record exists, the intake record does not.

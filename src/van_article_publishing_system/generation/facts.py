@@ -104,3 +104,20 @@ def extract_facts(document: SourceDocument, lexicon: Lexicon, names: NameDiction
             add("event", 0, len(text), actor=actors[0])
     return FactSheet(document.item_id, document.source_id, document.source_name, document.url,
                      document.published_at, parts, tuple(facts))
+
+
+_NOTATION = re.compile(r"표기|음역|철자|약칭|한글명|spelling|transliterat|romaniz|Korean name", re.I)
+_UNCERTAIN = re.compile(
+    r"미정|미확[정인]|불명확|미공개|공개되지 않|확정[하되]지 않|확인[하되]지 않|정해지지 않|"
+    r"\b(?:unknown|uncertain|unconfirmed|undecided|TBD|not (?:yet )?(?:confirmed|decided))\b", re.I)
+
+
+def review_cues(text: str) -> tuple[str, ...]:
+    """Advisory signals only. Neither actual findings nor substitutes for a citation."""
+    cues = []
+    if _NOTATION.search(text):
+        cues.append("notation_exceptions")
+    if any(_UNCERTAIN.search(part) and not _NOTATION.search(part)
+           for part in re.split(r"[,;]|(?:으며|이고|하고|이며)\s", text)):
+        cues.append("unverified")
+    return tuple(cues)
