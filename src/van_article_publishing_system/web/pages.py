@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from van_article_publishing_system.editorial.review_query import web_url
 from van_article_publishing_system.verification.conversions import PURPOSES, ROUNDINGS
-from van_article_publishing_system.web.desk import DEMO_SECTIONS, OPEN, ROLES
+from van_article_publishing_system.web.desk import IMAGE_FIELDS, OPEN, ROLES
 from van_article_publishing_system.web.pipeline import is_fictional
 
 KST = timezone(timedelta(hours=9), "KST")
@@ -46,7 +46,8 @@ NOTICES = {
     "selected": "선별 결과를 기록했습니다. 현재 판정과 남은 확인 사항을 살펴보세요.",
     "translated": "이 문장의 번안 확인을 기록했습니다. 최종 승인은 별도입니다.",
     "reopened": "승인을 취소하고 새 버전의 검수를 시작했습니다.",
-    "saved": "저장하고 원문과 다시 대조했습니다.", "checked": "원문과 다시 대조했습니다.",
+    "rights": "썸네일 사용 권리 확인 상태를 변경했습니다. 최종 승인은 별도입니다.",
+    "saved": "저장했습니다. 이 버전의 검수 항목을 확인하세요.", "checked": "원문과 다시 대조했습니다.",
     "approved": "승인했습니다. 이제 모의 CMS로 보낼 수 있습니다.", "rejected": "반려했습니다.",
     "sent": "모의 CMS에 초안으로 보냈습니다. 실제 사이트에는 올라가지 않았습니다.",
     "flagged": "민감 사안으로 표시하고 모의 알림을 남겼습니다. 실제 알림은 나가지 않습니다.",
@@ -381,6 +382,53 @@ def _guidance(v: dict) -> str:
     return result + "</section>"
 
 
+def _rights(image):
+    if not image:
+        return chip(("썸네일 없음", "off"))
+    if not image.confirmed_by:
+        return chip(("사용 권리 미확인", "wait"))
+    return f'{chip(("사용 권리 확인", "ok"))} {e(image.confirmed_by)} · {when(image.confirmed_at)}'
+
+
+def _metadata_details(metadata):
+    if not metadata:
+        return "<dt>분류</dt><dd>미확인</dd>"
+    image = metadata.thumbnail
+    rows = (f'<dt>분류</dt><dd>{e(metadata.category)}</dd>'
+            f'<dt>태그</dt><dd>{e(", ".join(metadata.tags)) or "없음"}</dd>'
+            f'<dt>썸네일</dt><dd>{_rights(image)}</dd>')
+    if image:
+        rows += "".join(f'<dt>{label}</dt><dd>{e(getattr(image, k)) or "누락"}</dd>'
+                        for k, label in IMAGE_FIELDS.items())
+    return rows
+
+
+def _mapping_status(v):
+    review, mapping = v["review_state"], v["mapping"]
+    section = mapping.sections.get(review.metadata.category) if review.metadata else None
+    category = "분류 누락"
+    if review.metadata:
+        category = (f"분류 {section}" if type(section) is int and section > 0
+                    else f"미지원 분류 {e(review.metadata.category)}")
+    issue = f'<p class="stop">{e(review.metadata_problem)}</p>' if review.metadata_problem else ""
+    return f"""<p class="hint">모의 CMS · 저장본 기준 {category} · 태그 {"지원" if mapping.tags is True else "미지원"}
+· 썸네일 {"URL 지원" if mapping.thumbnail is True else "미지원"}<br>실제 CMS의 분류 번호·허용 필드·이미지 규격은 미확정입니다.</p>{issue}"""
+
+
+def _image_inputs(image, typed):
+    values = {k: getattr(image, k, "") for k in IMAGE_FIELDS}
+    if typed:
+        values.update(typed["image"])
+    inputs = "".join(f'<label for="thumbnail_{k}">{label}</label>'
+                     f'<input id="thumbnail_{k}" name="thumbnail_{k}" value="{e(values.get(k))}">'
+                     for k, label in IMAGE_FIELDS.items())
+    return f"""<details class="image-fields"{" open" if image or any(values.values()) else ""}>
+<summary>썸네일 정보 (선택) · {_rights(image)}</summary>
+<p class="hint">이미지는 불러오지 않습니다. 사용하려면 모두 입력하고 저장한 뒤 권리를 확인하세요.
+기사 원문과 이미지 출처는 별도입니다. 내부용 두 항목은 전송하지 않습니다.
+사용하지 않으려면 여섯 칸을 모두 비우고 저장하세요.</p>{inputs}</details>"""
+
+
 def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
     article, metadata = v["article"], v["metadata"]
     values = typed or {
@@ -391,12 +439,17 @@ def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
         if not v["sent"] and not v["unresolved"]:
             note = "고치면 승인이 풀립니다." if article.status == "approved" else "고치면 다시 검수 대기가 됩니다."
             reopen = f'<p class="actions"><a class="button plain" href="{e(link(article.id))}&amp;edit=1">초안 고치기</a> <span>{note}</span></p>'
-        tags = e(values["tags"]) or "없음"
         return f"""<dl class="read"><dt>제목</dt><dd class="big">{e(article.title)}</dd><dt>리드</dt><dd>{e(article.lead)}</dd>
 <dt>본문</dt><dd>{paragraphs(article.body)}</dd><dt>요약</dt><dd>{e(article.summary)}</dd>
-<dt>분류</dt><dd>{e(values["category"]) or "없음"}</dd><dt>태그</dt><dd>{tags}</dd></dl>{reopen}"""
+{_metadata_details(metadata)}</dl>{_mapping_status(v)}{reopen}"""
+    image = metadata.thumbnail if metadata else None
+    rights = ""
+    if image and image.source and article.status in OPEN:
+        action, label = (("withdraw", "권리 확인 취소") if image.confirmed_by else
+                         ("confirm", "저장한 썸네일 사용 권리 확인"))
+        rights = f'<button class="plain" formaction="/thumbnail-rights" name="action" value="{action}">{label}</button>'
     options = '<option value="">고르세요</option>' + "".join(
-        f'<option{" selected" if name == values["category"] else ""}>{e(name)}</option>' for name in DEMO_SECTIONS)
+        f'<option{" selected" if name == values["category"] else ""}>{e(name)}</option>' for name in v["mapping"].sections)
     kind = v["report"].get("classification")
     suggested = {}
     if kind:
@@ -415,8 +468,9 @@ def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
 {e(values["summary"])}</textarea>
 <div class="pair"><div><label for="category">분류</label><select id="category" name="category">{options}</select></div>
 <div><label for="tags">태그 <small>쉼표로 구분</small></label><input id="tags" name="tags" value="{e(values["tags"])}"></div></div>
-<p class="hint">{hint}분류 이름은 확정 전 예시이고 실제 CMS의 분류가 아닙니다. 태그는 원문과 대조하지 않습니다. 대표 이미지는 전달 규격이 정해지지 않아 아직 넣을 수 없습니다.</p>
-<p class="actions"><button>저장하고 원문과 대조</button></p></form>"""
+<p class="hint">{hint}분류는 연습용입니다. 태그는 원문과 대조하지 않습니다.</p>
+{_image_inputs(image, typed)}{_mapping_status(v)}
+<p class="actions"><button>저장하고 원문과 대조</button>{rights}</p></form>"""
 
 
 def _conversion_records(report):
@@ -500,7 +554,8 @@ def _decision(page: Page, v: dict, editing: bool, reason: str) -> str:
     if article.status == "approved" and not editing:
         reopen = f'<form method="post" action="/reopen">{ids}<button class="plain">승인 취소 후 근거 재검수</button></form>'
         if v["problems"]:
-            return '<p class="stop">전송 전 재검수가 필요합니다.</p>' + reopen
+            return ('<p class="stop">전송 전 재검수가 필요합니다.</p><ul class="problems">'
+                    + "".join(f"<li>{e(p)}</li>" for p in v["problems"]) + "</ul>" + reopen)
         return f"""<p>승인이 끝났습니다. 모의 CMS에는 초안 상태로만 들어갑니다.</p>{lock}
 <form method="post" action="/send">{ids}<button{off}>모의 CMS에 초안으로 보내기</button></form>{reopen}"""
     if article.status == "approved":
@@ -596,7 +651,9 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
     if mine:
         kept = '<section class="panel kept"><h2>저장하지 못한 내 입력</h2><p>필요한 부분을 아래 최신 초안에 옮겨 적으세요.</p><dl class="read">' + "".join(
             f"<dt>{name}</dt><dd>{paragraphs(mine[key])}</dd>" for key, name in
-            (("title", "제목"), ("lead", "리드"), ("body", "본문"), ("summary", "요약"))) + "</dl></section>"
+            (*FIELD_NAMES.items(), ("category", "분류"), ("tags", "태그"))) + "".join(
+            f"<dt>{label}</dt><dd>{e(mine['image'][k])}</dd>" for k, label in IMAGE_FIELDS.items()
+            if mine["image"].get(k)) + "</dl></section>"
     flagged = any(x["event_type"] == "sensitive_flagged" and x["evidence_ref"] == f"revision:{a.revision}" for x in v["events"])
     alert = ""
     if notes.get("planted") and a.revision == 1:
@@ -638,7 +695,8 @@ def evidence(v: dict) -> str:
 <div class="head"><div><h1>버전 {a.revision}의 검증 근거</h1><p class="meta">{now}</p></div>
 <p class="jump"><a href="{e(link(a.id))}">기사 화면으로 가기</a></p></div>
 <div class="cols"><section class="panel"><h2>버전 {a.revision} 초안</h2><dl class="read"><dt>제목</dt><dd class="big">{e(a.title)}</dd>
-<dt>리드</dt><dd>{e(a.lead)}</dd><dt>본문</dt><dd>{paragraphs(a.body)}</dd><dt>요약</dt><dd>{e(a.summary)}</dd></dl></section>
+<dt>리드</dt><dd>{e(a.lead)}</dd><dt>본문</dt><dd>{paragraphs(a.body)}</dd><dt>요약</dt><dd>{e(a.summary)}</dd>
+{_metadata_details(v["metadata"])}</dl></section>
 <div class="stack"><section class="panel"><h2>원문</h2>{_source(v)}{changed}{_conversion_records(v["report"])}</section>
 <section class="panel"><h2>원문 대조 결과</h2>{_checks(v)}<h3>이 버전의 대조 이력</h3>{_check_history(v["checks"])}<h3>이 버전의 선별·번안·표기·표현 확인</h3>{_review_history(v["decisions"])}</section></div></div>"""
 
@@ -666,6 +724,13 @@ def _alerts(alerts: tuple[list[dict], int], settings, checked_at: str | None, ti
 <p class="hint">검수 대기 기준 {settings.review_wait_hours:g}시간, 확인 간격 {settings.check_every_minutes:g}분. {sample}<code>config/alerts.yaml</code>에서 바꿉니다. {checked}</p></section>"""
 
 
+def _received_image(image):
+    if not isinstance(image, dict):
+        return "<dt>썸네일</dt><dd>표시할 정보 없음</dd>"
+    return "".join(f"<dt>{IMAGE_FIELDS[k]}</dt><dd>{e(image.get(k))}</dd>"
+                   for k in ("url", "caption", "credit", "alt"))
+
+
 def cms(page: Page, drafts: list[dict], mode: str) -> str:
     buttons = "".join(f'<button name="mode" value="{k}" class="plain" aria-pressed="{"true" if k == mode else "false"}">{e(n)}</button>'
                       for k, n in MODES.items())
@@ -673,8 +738,9 @@ def cms(page: Page, drafts: list[dict], mode: str) -> str:
 <p class="meta"><span>{e(d["cms_article_id"])}</span><span>{when(d["received_at"])}</span></p><p>{e(d["payload"]["lead"])}</p>
 <details><summary>받은 내용 모두 보기</summary><dl class="read"><dt>본문</dt><dd>{paragraphs(d["payload"]["body"])}</dd>
 <dt>요약</dt><dd>{e(d["payload"]["summary"])}</dd><dt>분류 번호</dt><dd>{e(d["payload"]["sectionId"])} (연습용)</dd>
-<dt>태그</dt><dd>{e(", ".join(d["payload"]["tags"])) or "없음"}</dd>
-<dt>출처</dt><dd>{e(", ".join(s["name"] for s in d["payload"]["sources"]))}</dd></dl></details></li>""" for d in drafts)
+<dt>태그</dt><dd>{e(", ".join(d["payload"].get("tags", ()))) or "없음"}</dd>
+<dt>원문 출처</dt><dd>{e(", ".join(s["name"] for s in d["payload"]["sources"]))}</dd>
+{_received_image(d["payload"].get("thumbnail"))}</dl></details></li>""" for d in drafts)
     return f"""<h1>모의 CMS</h1><p class="lede">보낸 기사가 초안으로 쌓이는 가짜 CMS입니다. 이 컴퓨터 안에만 저장됩니다.</p>
 <section class="panel"><h2>전달 실패 연습</h2><form class="choices" method="post" action="/cms-mode">{page.hidden()}{buttons}</form>
 <p class="hint">다음에 보내는 기사부터 적용됩니다. 데모를 다시 켜면 정상으로 돌아갑니다.</p></section>

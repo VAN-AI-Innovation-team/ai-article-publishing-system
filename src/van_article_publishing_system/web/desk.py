@@ -22,7 +22,8 @@ from van_article_publishing_system.operations.metrics import Metrics
 from van_article_publishing_system.publishing.draft_upload import (
     DraftReceipt, DraftUploader, TransportError, UploadError,
 )
-from van_article_publishing_system.publishing.metadata import Metadata
+from van_article_publishing_system.publishing.metadata import Metadata, Thumbnail
+from van_article_publishing_system.publishing.mock_metadata import DEMO_SECTIONS, MockMetadataMap
 from van_article_publishing_system.verification import conversions
 from van_article_publishing_system.verification.models import FIELDS
 from van_article_publishing_system.web.reviews import (
@@ -30,10 +31,8 @@ from van_article_publishing_system.web.reviews import (
 )
 from van_article_publishing_system.web.pipeline import ROOT, Checked, Excluded, NewsPipeline, ProcessingError
 
-# Demo placeholders, NOT real CMS sections. The CMS owner must supply the real mapping.
-# Keep existing choices and their payload IDs for saved articles and retries.
-DEMO_SECTIONS = {"경제": 9001, "정치": 9002, "국제": 9006, "인문학": 9007, "문학/책": 9008, "나머지": 9009,
-                 "경제·산업": 9001, "정치·정책": 9002, "사회": 9003, "과학·기술": 9004, "문화·스포츠": 9005}
+IMAGE_FIELDS = {"url": "이미지 URL", "caption": "설명", "credit": "크레디트", "alt": "대체 문구",
+                "source": "이미지 출처 (내부용)", "license_note": "사용 근거 (내부용)"}
 ROLES = {"editor": "데모 편집자", "approver": "데모 승인자"}
 CMS_MODES = ("ok", "authentication", "no_response")
 ALERTS = ROOT / "config" / "alerts.yaml"
@@ -73,7 +72,15 @@ class StoredMockCms:
     def drafts(self) -> list[dict]:
         with closing(self.workspace.connect()) as db:
             rows = db.execute("SELECT * FROM mock_cms_drafts ORDER BY received_at DESC").fetchall()
-        return [{**dict(r), "payload": json.loads(r["payload"])} for r in rows]
+        drafts = []
+        for row in rows:
+            payload = json.loads(row["payload"])
+            # Legacy local receipts included private notes and an unverified URL.
+            if "thumbnail_evidence" in payload:
+                payload.pop("thumbnail_evidence")
+                payload.pop("thumbnail", None)
+            drafts.append({**dict(row), "payload": payload})
+        return drafts
 
 
 class EditorDesk:
@@ -84,7 +91,8 @@ class EditorDesk:
         self.ws = Workspace(SQLiteReviewService(db_path), db_path, review_policy=self._review_state)
         self.reviews = ReviewLog(self.ws)
         self.cms = StoredMockCms(self.ws)
-        self.uploader = DraftUploader(self.ws, self.cms, DEMO_SECTIONS)
+        self.uploader = DraftUploader(self.ws, self.cms,
+                                      MockMetadataMap(dict(DEMO_SECTIONS), tags=True, thumbnail=True))
         self.metrics = Metrics(self.ws)
         self.notifier = CHANNELS[self.alerts.channel]()
         self.alerts_checked_at: str | None = None
@@ -202,10 +210,11 @@ class EditorDesk:
             conversions.validate(document_from_item(self.item(article.id)), article.body, article.revision, report)
             article = self._withdraw_conversions(article, "자동", "editor")
         elif article.status == "approved":
-            metadata = self.ws.metadata(article.id, article.revision)
+            metadata = self._saved_metadata(article.id, article.revision)
             article = self.ws.review.reopen(article.id, "자동", "원문이 바뀜")
             if metadata:
-                self.ws.set_metadata(article.id, article.revision, metadata, actor="자동", role="editor")
+                self.ws.set_metadata(article.id, article.revision, metadata.for_new_revision(),
+                                     actor="자동", role="editor")
         elif article.status in OPEN:
             self.ws.set_evidence(article.id, Evidence(article.revision), actor="자동", role="editor")
         self._save_item(item)
@@ -283,6 +292,7 @@ class EditorDesk:
             facts = checks[-1]["evidence"].facts if checks else ()
             return {
                 "article": article, "current": current.revision, "item": self.item(article_id),
+                "metadata": self._saved_metadata(article_id, revision),
                 "decisions": [h for h in self.reviews.history(article_id) if h["revision"] == revision],
                 "facts": facts, "fact_statuses": tuple(f.effective_status for f in facts),
                 "report": self.notes(article_id, revision) if facts else {},
@@ -296,10 +306,16 @@ class EditorDesk:
     def exists(self, article_id: str) -> bool:
         return article_id in self.ws.ids()
 
+    def _saved_metadata(self, article_id, revision):
+        try:
+            return self.ws.metadata(article_id, revision)
+        except EditorialError:
+            return None  # The review gate separately reports and blocks malformed rows.
+
     def _review_state(self, article, evidence):
         return self.reviews.state(article, evidence, self.item(article.id), self.notes(article.id),
                                   self.notes(article.id, article.revision), self.pipeline,
-                                  self.pending_source(article.id) is not None)
+                                  self.pending_source(article.id) is not None, self.uploader.mapping)
 
     def view(self, article_id: str) -> dict:
         with self.ws.lock:
@@ -309,6 +325,7 @@ class EditorDesk:
             receipt = self.uploader.receipt(article_id)
             current = receipt if receipt and receipt["revision"] == article.revision else None
             detail.update(
+                mapping=self.uploader.mapping,
                 item=self.item(article_id), receipt=receipt,
                 state=self._state(article, receipt),
                 source_changed=self.pending_source(article_id) is not None,
@@ -386,9 +403,9 @@ class EditorDesk:
                              "이 화면에서는 채울 수 없으니 수집 담당자에게 알려 주세요.")
         if not found and detail["verification_status"] != "normal":
             found.append("사실 카드와 원문 출처가 연결되지 않았습니다.")
-        if detail["metadata"] is None:
-            found.append("분류를 아직 고르지 않았습니다. 초안에서 분류를 고르고 저장하세요.")
         review = detail["review_state"]
+        if review.metadata_problem:
+            found.append(review.metadata_problem)
         if review.conversion_problem:
             found.append(review.conversion_problem)
         if not review.current:
@@ -409,23 +426,63 @@ class EditorDesk:
             raise Conflict("그사이 다른 사람이 새 버전을 저장했습니다. 최신 내용을 확인해 주세요.")
         return article
 
-    def has_unsaved(self, article_id: str, fields: dict, category: str, tags: str) -> bool:
+    def has_unsaved(self, article_id: str, fields: dict, category: str, tags: str,
+                    image_fields: dict) -> bool:
         article = self.ws.review.get(article_id)
-        saved = self.ws.metadata(article_id, article.revision)
+        saved = self._saved_metadata(article_id, article.revision)
+        image = saved.thumbnail if saved else None
         return (any(getattr(article, n) != fields[n] for n in FIELDS)
                 or category != (saved.category if saved else "")
-                or self._tags(tags) != (saved.tags if saved else ()))
+                or self._tags(tags) != (saved.tags if saved else ())
+                or any(image_fields.get(k, "").strip(" ") != getattr(image, k, "") for k in IMAGE_FIELDS))
 
     @staticmethod
     def _tags(value: str) -> tuple[str, ...]:
-        parts = tuple(t.strip() for t in value.split(",") if t.strip())
+        parts = tuple(value.split(",")) if value.strip() else ()
         try:
             return Metadata("-", parts).tags
         except EditorialError:
             raise DeskError("태그는 쉼표로 나누고, 20개까지, 한 개에 80자까지 쓸 수 있습니다.") from None
 
+    @staticmethod
+    def _thumbnail(values, saved):
+        if values is None:
+            return saved  # Existing Python callers edit text without a thumbnail form.
+        if saved and not IMAGE_FIELDS.keys() <= values.keys():
+            raise DeskError("썸네일 입력란이 누락되었습니다. 최신 화면을 열어 주세요.")
+        data = {k: values.get(k, "").strip(" ") for k in IMAGE_FIELDS}
+        if not any(data.values()):
+            return None
+        if not data["source"]:
+            raise DeskError("기사 원문과 별도로 썸네일 이미지 출처를 적어 주세요.")
+        try:
+            image = Thumbnail(**data)
+        except EditorialError as exc:
+            raise DeskError(str(exc)) from None
+        return saved if saved and saved.unconfirmed() == image else image
+
+    def thumbnail_rights(self, article_id, revision, role, token, action):
+        with self.ws.lock:
+            article = self.check_revision(article_id, revision)
+            view = self.view(article_id)
+            if token != view["review_token"]:
+                raise Conflict("저장된 정보가 바뀌었습니다. 최신 내용을 확인하세요.")
+            metadata = view["metadata"]
+            image = metadata.thumbnail if metadata else None
+            if (role not in ROLES or article.status not in OPEN or view["sent"] or view["unresolved"]
+                    or view["source_changed"] or not image or not image.source):
+                raise DeskError("검수 중인 기사에서 이미지 출처와 사용 근거를 먼저 저장하세요.")
+            if action == "confirm" and not image.confirmed_by:
+                image = replace(image, confirmed_by=ROLES[role], confirmed_at=utc_now())
+            elif action == "withdraw" and image.confirmed_by:
+                image = image.unconfirmed()
+            else:
+                raise DeskError("썸네일 사용 권리 확인 상태를 확인하세요.")
+            self.ws.set_metadata(article_id, revision, replace(metadata, thumbnail=image),
+                                 actor=ROLES[role], role=role)
+
     def save(self, article_id: str, revision: int, role: str, fields: dict, category: str, tags: str,
-             token: str | None = None):
+             token: str | None = None, *, image_fields: dict | None = None):
         with self.ws.lock:
             self.check_revision(article_id, revision)
             before = self.view(article_id)
@@ -435,27 +492,38 @@ class EditorDesk:
                 raise DeskError("지난 전달 결과를 먼저 확인해 주세요. 그대로 고치면 같은 기사가 두 번 갈 수 있습니다.")
             if not all(fields[n].strip() for n in FIELDS):
                 raise DeskError("제목, 리드, 본문, 요약을 모두 채워 주세요.")
-            if category and category not in DEMO_SECTIONS:
+            if role not in ROLES:
+                raise DeskError("편집 권한이 필요합니다.")
+            if token is not None and token != before["review_token"]:
+                raise Conflict("저장된 정보나 대조 근거가 바뀌었습니다. 최신 내용을 확인해 주세요.")
+            if category and category not in self.uploader.mapping.sections:
                 raise DeskError("목록에 있는 분류를 골라 주세요.")
             tag_values = self._tags(tags)
-            if tag_values and not category:
-                raise DeskError("태그를 저장하려면 분류도 골라 주세요.")
-            text_changed = any(getattr(before["article"], n) != fields[n] for n in FIELDS)
-            if token is not None and token != before["review_token"]:
-                raise Conflict("대조 근거가 바뀌었습니다. 최신 내용을 확인해 주세요.")
-            if not text_changed and before["article"].status not in OPEN:
-                raise DeskError("바뀐 내용이 없습니다. 분류나 태그만 바꾸려면 글도 고쳐야 새 버전이 됩니다.")
             old = before["metadata"]
-            if old and not category and not text_changed:
-                raise DeskError("분류를 비울 수 없습니다. 다른 분류를 골라 주세요.")
+            image = self._thumbnail(image_fields, old.thumbnail if old else None)
+            if not category and (old or tag_values or image):
+                raise DeskError("분류를 골라야 태그와 썸네일을 저장할 수 있습니다.")
+            metadata = Metadata(category, tag_values, image) if category else None
             actor = ROLES[role]
-            article = self.ws.edit(article_id, actor, role, revision, **fields)
-            if category:
-                self.ws.set_metadata(article_id, article.revision,
-                                     Metadata(category, tag_values, old.thumbnail if old else None),
-                                     actor=actor, role=role)
-            if text_changed:
+            article = before["article"]
+            text_changed = any(getattr(article, n) != fields[n] for n in FIELDS)
+            conversion = None
+            if not text_changed and article.status not in OPEN:
+                if metadata == old:
+                    raise DeskError("바뀐 내용이 없습니다.")
+                article = self.ws.review.reopen(article_id, actor, "분류·태그·썸네일 변경")
+                self.ws.audit.record(article_id, "edited", actor_id=actor, evidence_ref=f"revision:{article.revision}")
+                if before["review_state"].current and before["report"].get("conversion"):
+                    conversion = {**before["report"]["conversion"], "revision": article.revision}
+            else:
+                article = self.ws.edit(article_id, actor, role, revision, **fields)
+            if metadata:
+                if article.revision != revision:
+                    metadata = metadata.for_new_revision()
+                self.ws.set_metadata(article_id, article.revision, metadata, actor=actor, role=role)
+            if article.revision != revision:
                 self.recheck(article_id, article.revision, role,
+                             conversion=conversion,
                              prior=before["report"] if before["review_state"].current else None)
 
     def recheck(self, article_id: str, revision: int, role: str, token: str | None = None, *,
@@ -499,10 +567,10 @@ class EditorDesk:
             self.ws.set_evidence(article_id, checked.evidence, actor=ROLES[role], role=role)
 
     def _edit_body(self, article, body, actor, role):
-        metadata = self.ws.metadata(article.id, article.revision)
+        metadata = self._saved_metadata(article.id, article.revision)
         updated = self.ws.edit(article.id, actor, role, article.revision, body=body)
         if metadata:
-            self.ws.set_metadata(article.id, updated.revision, metadata, actor=actor, role=role)
+            self.ws.set_metadata(article.id, updated.revision, metadata.for_new_revision(), actor=actor, role=role)
         return updated
 
     def _withdraw_conversions(self, article, actor, role):
@@ -622,7 +690,7 @@ class EditorDesk:
             else:
                 article = self.ws.review.reopen(article_id, ROLES[role], "근거 재검수")
             if view["metadata"]:
-                self.ws.set_metadata(article_id, article.revision, view["metadata"],
+                self.ws.set_metadata(article_id, article.revision, view["metadata"].for_new_revision(),
                                      actor=ROLES[role], role=role)
             self.recheck(article_id, article.revision, role,
                          prior=view["report"] if view["review_state"].current else None)

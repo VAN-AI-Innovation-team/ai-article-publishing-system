@@ -85,6 +85,8 @@ textarea { resize: vertical; display: block; }
 input:disabled, textarea:disabled { background: var(--off-bg); }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .hint { color: var(--soft); font-size: 14px; margin: 10px 0 0; }
+.image-fields { margin-top: 16px; border-block: 1px solid var(--line); padding-block: 12px; }
+.image-fields summary { display: list-item; min-height: auto; padding-block: 8px; }
 dl { margin: 0; } dd { margin: 0; }
 .read dt { color: var(--soft); font-size: 14px; margin-top: 14px; } .read dt:first-child { margin-top: 0; }
 .read .big { font-size: 19px; font-weight: 700; line-height: 1.45; }
