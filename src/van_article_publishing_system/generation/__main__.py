@@ -18,13 +18,14 @@ def main(argv=None) -> int:
     parser.add_argument("--config", type=Path, default=Path("config/ai_processing"))
     parser.add_argument("--db", type=Path, help="결과를 저장할 SQLite 파일")
     parser.add_argument("--json", action="store_true", help="전체 결과를 JSON으로 출력")
+    parser.add_argument("--review-rules", type=Path, help="승인된 로컬 names.yaml 및 expressions.yaml 폴더")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):  # Korean output on Windows consoles
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     try:
         items = json.loads(args.file.read_text(encoding="utf-8"))
-        settings, provider = load_settings(args.config), provider_from_env()
+        settings, provider = load_settings(args.config, review_rules=args.review_rules), provider_from_env()
     except (OSError, ValueError, ProviderError) as exc:
         print(f"오류: {exc}", file=sys.stderr)
         return 2

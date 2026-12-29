@@ -1,0 +1,15 @@
+# 합성 시험 전용. 운영 기준이나 실제 승인이 아닙니다.
+confirmed: true
+approval:
+  mode: synthetic
+  approved_by: TEST-DESK
+  approved_at: "2026-01-01T09:00:00+09:00"
+  version: "fixture-1"
+  source: TEST-N
+names:
+  - {id: N1, kind: person, canonical: 라일리 베일, aliases: [Riley Vale, 라일리베일]}
+  - {id: N2, kind: organisation, canonical: 가상센터, aliases: [가상연구소, 가상원, 가상단]}
+  - {id: N3, kind: organisation, canonical: 가상박물관, aliases: [가상원]}
+  - {id: N4, kind: person, canonical: 박가을, aliases: [박가을씨]}
+  - {id: N5, kind: person, canonical: 박가을, aliases: [가을씨]}
+  - {id: N6, kind: person, canonical: 테리 예시, aliases: [Terry], context: 가상시}

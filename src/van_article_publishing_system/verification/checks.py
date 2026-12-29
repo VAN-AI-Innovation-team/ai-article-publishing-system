@@ -20,7 +20,7 @@ from .extract import (
     unbalanced_quotes, words,
 )
 from .models import FIELDS, Claim, Draft, Finding, Report, SourceDocument
-from .names import NameDictionary
+from .names import NameDictionary, check_notation
 
 FIELD_LABELS = {"title": "제목", "lead": "리드", "body": "본문", "summary": "요약"}
 MAX_CITED_SPANS = 5
@@ -53,7 +53,8 @@ def injection_matches(text: str, lexicon: Lexicon) -> list[re.Match]:
 
 def verify_draft(draft: Draft, document: SourceDocument, lexicon: Lexicon,
                  names: NameDictionary) -> Report:
-    findings: list[Finding] = []
+    names = names.for_document(document, lexicon)
+    findings = check_notation(draft, document, lexicon, names)
     for warning in document.warnings:
         findings.append(Finding("source_incomplete", "needs_review", warning))
     if not document.body.strip():
@@ -124,10 +125,6 @@ class _Checker:
             add("instruction_in_draft", "needs_review", "지시문으로 의심되는 문장을 근거로 사용했습니다.")
         if unbalanced_quotes(claim.text):
             add("unbalanced_quote", "needs_review", "따옴표의 짝이 맞지 않아 인용문을 확인할 수 없습니다.")
-        for match in self.names.find(claim.text, self.names.ambiguous):
-            add("ambiguous_name", "needs_review", "표기 사전에서 둘 이상을 가리키는 이름입니다: "
-                + ", ".join(self.names.ambiguous[match["name"]]),
-                Token("name", *match.span("name"), match["name"]))
 
         if REFERS_BACK.match(claim.text) and not self._follows_context(index, claim):
             add("context_lost", "needs_review",
@@ -147,6 +144,10 @@ class _Checker:
         self._names(claim, cited_text, foreign, add)
         self._quotes(index, claim, cited_text, foreign, add)
         if foreign:
+            uncertain = re.compile(r"\b(?:may|might|could|plan(?:s|ned|ning)?|estimat\w*|consider\w*|propos\w*)\b", re.I)
+            if uncertain.search(" ".join(texts)) and re.search(r"확정|확실|결정했다|완료했다", claim.text):
+                add("certainty_changed", "needs_review",
+                    "원문의 가능성·계획을 확정된 사실로 바꾸지 않았는지 확인하세요.", evidence=" / ".join(texts))
             add("cross_language", "needs_review",
                 "원문과 언어가 달라 문장 의미를 자동으로 대조할 수 없습니다.", evidence=" ".join(texts))
         elif texts:
@@ -280,13 +281,16 @@ class _Checker:
     def _speaker(self, index: int, claim: Claim, quote: Token, wanted: str, add) -> None:
         before = [c.text for c in self.draft.claims[:index] if c.field == claim.field]
         said, unsure = self._find_speaker([*before, claim.text], len(before), quote.start)
-        if said is None:
-            return
         for i, sentence in enumerate(self.source_sentences):
             match = next((q for q in quotes(sentence) if wanted in _quote_key(q.text)), None)
             if match is None:
                 continue
             real, inferred = self._find_speaker(self.source_sentences, i, match.start)
+            if said is None:
+                if real:
+                    add("speaker_unconfirmed", "needs_review",
+                        "초안에서 원문의 발언 주체를 확인할 수 없습니다.", quote, sentence)
+                return
             if real is None:
                 add("speaker_unconfirmed", "needs_review",
                     f"원문에서 이 발언을 한 사람을 확인하지 못했습니다 (초안: {said}).", quote, sentence)
@@ -301,6 +305,18 @@ class _Checker:
         inside = [(q.start, q.end) for q in quotes(texts[i])]
         found = [p for p in self._people_in(texts[i])
                  if not any(a <= p.start < b for a, b in inside)]
+        # Dictionary spellings can fall outside the Korean surname heuristics.
+        # Compare the same identity on both sides without rewriting the quotation.
+        for match in self.names.matches(texts[i]):
+            if any(a <= match.start() < b for a, b in inside) or match["name"] in self.names.ambiguous:
+                continue
+            entry, = self.names.lookup(match["name"])
+            if entry.kind != "person" or not self.names.supported(entry, match, [texts[i]]):
+                continue
+            found = [p for p in found if not match.start() <= p.start < match.end()]
+            found.append(Token("person", *match.span("name"), match["name"],
+                               (entry.canonical, ""), match["josa"] or ""))
+        found.sort(key=lambda p: p.start)
         subjects = [p for p in found if _is_subject(p.josa)] or found
         if subjects:
             earlier = [p for p in subjects if p.start < position]
@@ -386,6 +402,9 @@ class _Checker:
         if bool(_NEGATION.search(text)) != bool(_NEGATION.search(best)):
             add("negation_changed", "needs_review", "부정 표현의 유무가 근거 문장과 다릅니다.",
                 evidence=best)
+        if ("확정" in text and "확정" not in best
+                and any(h in best for h in ("계획", "추정", "검토", "예정", "가능성"))):
+            add("certainty_changed", "needs_review", "원문의 유보된 내용을 확정으로 바꿨습니다.", evidence=best)
         if dropped := [h for h in self.lexicon.hedges if h in best and h not in text]:
             add("hedge_dropped", "needs_review",
                 "근거 문장의 유보 표현이 빠졌습니다: " + ", ".join(dropped), evidence=best)

@@ -1,0 +1,26 @@
+# 합성 시험 전용. 운영 기준이나 실제 승인이 아닙니다.
+confirmed: true
+approval:
+  mode: synthetic
+  approved_by: TEST-DESK
+  approved_at: "2026-01-01T09:00:00+09:00"
+  version: "fixture-1"
+  source: TEST-E
+expressions:
+  - id: E1
+    kind: banned
+    text: 폭탄
+    exceptions: [폭탄 제거]
+    severity: error
+    message: 합성 차단 규칙
+    suggestion: 사실 관계로 고쳐 쓰기
+  - id: E2
+    kind: unverified
+    regex: 알려졌다|전해졌다
+    severity: needs_review
+    message: 출처와 전언 범위 확인
+  - id: E3
+    kind: assertive
+    regex: 가상시\s?최초|반드시
+    severity: needs_review
+    message: 근거와 비교 범위 확인

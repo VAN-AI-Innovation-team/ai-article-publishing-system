@@ -1,6 +1,7 @@
 """Revision-bound editorial decisions. Machine results are never overwritten by a confirmation."""
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 import hashlib
@@ -11,7 +12,8 @@ from van_article_publishing_system.editorial.review_query import Evidence, utc_n
 from van_article_publishing_system.generation.adapter import document_from_item
 from van_article_publishing_system.processing.candidates import NewsEvidence
 from van_article_publishing_system.verification import conversions
-from van_article_publishing_system.verification.models import FIELDS, Span
+from van_article_publishing_system.verification.expressions import check_expressions
+from van_article_publishing_system.verification.models import FIELDS, Claim, Draft, Span
 
 
 def digest(*values) -> str:
@@ -62,6 +64,7 @@ class ReviewLog:
                 );
                 CREATE INDEX IF NOT EXISTS review_decisions_by_article
                     ON review_decisions(article_id, id);
+                -- Keep the original table name for existing desks. Bind every approval now.
                 CREATE TABLE IF NOT EXISTS conversion_approvals (
                     article_id TEXT NOT NULL, revision INTEGER NOT NULL, token TEXT NOT NULL,
                     PRIMARY KEY(article_id, revision)
@@ -95,8 +98,10 @@ class ReviewLog:
         raw = {k: v for k, v in report.items() if k not in ("source_key", "check_id", "evidence_key")}
         evidence_key = digest(asdict(evidence), fields, raw)
         scope = digest(article.id, article.revision, key, report.get("check_id"), evidence_key)
-        token = digest(scope, pending, history[-1]["id"] if history else None)
+        policy = pipeline.settings.review_policy() if hasattr(pipeline, "settings") else None
+        token = digest(scope, pending, policy, history)
         current = bool(key and not pending and item.full_text_collected and report.get("check_id")
+                       and policy and report.get("review_policy") == policy
                        and report.get("source_key") == source_key(item)
                        and report.get("evidence_key") == evidence_key)
         initial = notes.get("candidate", {})
@@ -119,24 +124,46 @@ class ReviewLog:
         if current and "conversion" in report:
             try:
                 conversions.validate(document_from_item(item), article.body, article.revision, report)
+                check_rendered_expressions(report["conversion"]["base"], article.body, pipeline.settings)
             except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
                 problem = "병기의 원문 구간·산출 근거·계산 결과를 다시 확인하세요."
-            if article.status == "approved":
-                with closing(self.ws.connect()) as db:
-                    bound = db.execute("SELECT token FROM conversion_approvals WHERE article_id=? AND revision=?",
-                                       (article.id, article.revision)).fetchone()
-                if not bound or bound[0] != token:
-                    problem = "이 병기 근거에 대한 최종 승인이 없습니다. 승인을 취소하고 다시 검수하세요."
-        if current and not problem and item.source_type == "foreign_media":
-            # A selection change also starts a new round of translation checks.
-            confirmed = {h["data"]["index"] for h in history if h["action"] == "translation"
+        if current and article.status == "approved":
+            with closing(self.ws.connect()) as db:
+                bound = db.execute("SELECT token FROM conversion_approvals WHERE article_id=? AND revision=?",
+                                   (article.id, article.revision)).fetchone()
+            if not bound or bound[0] != token:
+                problem = "현재 대조 근거에 대한 최종 승인이 없습니다. 승인을 취소하고 다시 검수하세요."
+        if current and not problem:
+            # Selection changes start a fresh round of checks for each occurrence.
+            confirmed = {(h["data"]["index"], h["data"].get("problem_index")) for h in history
+                         if h["action"] in ("translation", "warning") and h["actor"] and h["reason"].strip()
                          and h["scope"] == scope and (not selection or h["id"] > selection["id"])}
-            evidence = apply_translations(item, report, evidence, confirmed)
+            evidence = apply_confirmations(item, report, evidence, confirmed)
         return ReviewState(evidence, candidate, report, history, token, scope, current, problem)
 
 
-def apply_translations(item, report, evidence, confirmed):
-    """Only a complete, linked claim with exactly one cross-language warning is eligible."""
+def check_rendered_expressions(base, rendered, settings):
+    """The fact checker reads the base. Also guard text introduced by an annotation."""
+    def matches(text):
+        draft = Draft((Claim("body", text),))
+        return Counter((f.code, f.text) for f in check_expressions(draft, settings.expressions)
+                       if f.severity != "info")
+
+    if matches(rendered) - matches(base):
+        raise conversions.ConversionError("병기로 인해 새 표현 경고가 발생합니다. 원문 표기를 유지하세요.")
+
+
+def reviewable(problem, claim):
+    code = problem["code"]
+    if code.startswith(("expression:unverified:", "expression:assertive:")):
+        return True
+    if code in ("notation_exception", "ambiguous_name", "unknown_foreign_name"):
+        return any(problem["draft"] in source for source in claim["sources"])
+    return False
+
+
+def apply_confirmations(item, report, evidence, confirmed):
+    """A decision clears exactly one warning and never changes machine evidence."""
     document = document_from_item(item)
     claims = report.get("claims", [])
     cards = list(evidence.facts)
@@ -148,19 +175,37 @@ def apply_translations(item, report, evidence, confirmed):
         problems = claim["problems"]
         if not (card.status == claim["status"] == "needs_review" and card.claim == claim["text"]
                 and card.source_url == item.original_url and claim.get("spans")
-                and not claim.get("unknown_sources") and len(problems) == 1
-                and problems[0].get("code") == "cross_language"
-                and problems[0]["severity"] == "needs_review"):
+                and not claim.get("unknown_sources") and problems
+                and all(p["severity"] == "needs_review" for p in problems)):
             continue
         spans = [Span(**span) for span in claim["spans"]]
         if not all(s.valid_for(document) and s.text.strip() for s in spans):
             continue
         if [s.text for s in spans] != claim["sources"]:
             continue
-        claim["translation_index"] = i
-        if i in confirmed:
-            cards[offset + i] = replace(card, status="normal")
+        translation = item.source_type == "foreign_media" and any(
+            p["code"] == "cross_language" for p in problems)
+        if not all(reviewable(p, claim) or (translation and p["code"] == "cross_language")
+                   for p in problems):
+            continue
+        pending = False
+        for j, problem in enumerate(problems):
+            if problem["code"] == "cross_language":
+                continue
+            if (i, j) in confirmed:
+                problem["resolved"] = True
+            else:
+                problem["review_index"] = (i, j)
+                pending = True
+        if pending:
+            continue
+        if translation:
+            claim["translation_index"] = i
+            if (i, None) not in confirmed:
+                continue
             claim["confirmed"] = True
+        cards[offset + i] = replace(card, status="normal")
+        claim["resolved"] = True
     return replace(evidence, facts=tuple(cards))
 
 
