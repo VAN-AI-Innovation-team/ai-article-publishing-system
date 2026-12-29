@@ -76,7 +76,10 @@ class DraftUploader:
             if (article.revision != expected_revision or article.status != "approved"
                     or article.approved_revision != expected_revision):
                 raise UploadError("Current revision must be approved")
-            evidence = ws.evidence(article_id, expected_revision)
+            try:
+                evidence = ws.reviewed_evidence(article)
+            except EditorialError as exc:
+                raise UploadError("Current revision requires editorial review") from exc
             if evidence.status != "normal":
                 raise UploadError("Current revision requires complete, normal verification")
             metadata = ws.metadata(article_id, expected_revision)

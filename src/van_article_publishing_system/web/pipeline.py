@@ -9,7 +9,7 @@ from __future__ import annotations
 import difflib
 import json
 import sqlite3
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Mapping
 from urllib.parse import urlsplit
@@ -33,7 +33,7 @@ from van_article_publishing_system.processing.normalization import NormalizedFee
 from van_article_publishing_system.verification.checks import verify_draft
 from van_article_publishing_system.verification.expressions import check_expressions
 from van_article_publishing_system.verification.extract import sentences, squash, words
-from van_article_publishing_system.verification.models import FIELDS, Claim, Draft, Report, SourceDocument
+from van_article_publishing_system.verification.models import FIELDS, Claim, Draft, Report, SourceDocument, Span
 
 ROOT = Path(__file__).resolve().parents[3]
 DEMO = ROOT / "examples" / "editor_demo"
@@ -159,7 +159,7 @@ class NewsPipeline:
     # --- drafting ---
 
     def process(self, item: CollectedItem) -> DraftPackage:
-        decision = self._candidate(item)
+        decision = self.candidate(item, self.selection_facts(item))
         if decision.decision == "excluded":
             raise Excluded(decision.reason)
         if not item.full_text_collected:
@@ -172,7 +172,8 @@ class NewsPipeline:
         labels = {key: label for key, label, _ in self.settings.categories.categories}
         kind = result.classification
         notes = {
-            "candidate": {"decision": decision.decision, "reason": decision.reason},
+            "candidate": {"decision": decision.decision, "reason": decision.reason,
+                          "values": asdict(self.selection_facts(item))},
             "category": {"label": labels.get(kind.category), "reason": kind.reason},
             "facts": [{"kind": f.kind, "text": f.text, "sentence": next(
                 s.span.text for s in result.facts.sentences if s.id == f.sentence_id)}
@@ -183,25 +184,50 @@ class NewsPipeline:
         return DraftPackage(result.article_fields(),
                             _checked(document, result.draft, result.report, 1), notes)
 
-    def _candidate(self, item: CollectedItem):
-        """Only facts a person supplied are used; anything else stays unknown."""
+    def selection_facts(self, item: CollectedItem) -> NewsEvidence:
         known = self.news_evidence.get(canonical_url(item.original_url), NewsEvidence())
+        return replace(known, source_type=item.source_type or None)
+
+    def candidate(self, item: CollectedItem, known: NewsEvidence):
         feed_item = NormalizedFeedItem(
             item.source_id, item.title, item.original_url, item.published_at or "", item.author,
             item.summary, item.body_text, "", item.full_text_collected)
         return evaluate_candidate(feed_item, self.rules,
                                   evidence=replace(known, source_type=item.source_type or None))
 
-    def verify(self, item: CollectedItem, fields: Mapping[str, str], revision: int) -> Checked:
-        """Check text a person edited. Each sentence is paired with its closest source sentence."""
+    def verify(self, item: CollectedItem, fields: Mapping[str, str], revision: int,
+               *, prior: dict | None = None) -> Checked:
+        """Recheck all claims. Keep valid citations for unchanged translated fields."""
         if not item.full_text_collected:
             raise ProcessingError("no_full_text")
         document = adapter.document_from_item(item)
         draft = draft_from_text(fields, document, self.settings)
+        if prior and item.source_type == "foreign_media":
+            draft = retain_citations(draft, fields, document, prior)
         report = verify_draft(draft, document, self.settings.lexicon, self.settings.names)
         report = Report((*check_expressions(draft, self.settings.expressions), *report.findings),
                         report.checked_claims)
         return _checked(document, draft, report, revision)
+
+
+def retain_citations(draft: Draft, fields, document, prior) -> Draft:
+    """A lexical match cannot recover an explicit citation across languages.
+
+    Reuse the original ranges only for an unchanged field of the same source.
+    Never carry forward a confirmation or replace unknown source IDs.
+    """
+    claims = []
+    for field in FIELDS:
+        rows = [c for c in prior.get("claims", []) if c["field"] == field]
+        if (rows and "\n".join(c["text"] for c in rows) == fields[field]
+                and all(c.get("spans") for c in rows)):
+            original = [Claim(field, c["text"], tuple(Span(**s) for s in c["spans"]),
+                              tuple(c["unknown_sources"])) for c in rows]
+            if all(s.valid_for(document) for c in original for s in c.spans):
+                claims.extend(original)
+                continue
+        claims.extend(draft.of(field))
+    return Draft(tuple(claims))
 
 
 def draft_from_text(fields: Mapping[str, str], document: SourceDocument, settings: Settings) -> Draft:
@@ -237,7 +263,8 @@ def _checked(document: SourceDocument, draft: Draft, report: Report, revision: i
         raise ProcessingError("verification")  # the gate must never be looser than the checker
     claims = [{
         "field": claim.field, "text": claim.text, "status": report.claim_status(index),
-        "sources": [s.text for s in claim.spans],
+        "sources": [s.text for s in claim.spans], "spans": [asdict(s) for s in claim.spans],
+        "unknown_sources": list(claim.unknown_sources),
         "copied": any(squash(s.text) == squash(claim.text) for s in claim.spans),
         "problems": [_problem(f) for f in report.findings if f.claim == index and f.severity != "info"],
     } for index, claim in enumerate(draft.claims)]
@@ -246,7 +273,7 @@ def _checked(document: SourceDocument, draft: Draft, report: Report, revision: i
 
 
 def _problem(finding) -> dict:
-    return {"severity": finding.severity, "message": finding.message, "draft": finding.text,
+    return {"code": finding.code, "severity": finding.severity, "message": finding.message, "draft": finding.text,
             "evidence": finding.evidence, "suggestion": finding.suggestion}
 
 
