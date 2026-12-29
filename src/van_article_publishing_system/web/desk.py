@@ -14,6 +14,7 @@ from van_article_publishing_system.collection.storage import StorageError
 from van_article_publishing_system.editorial.persistent_review import SQLiteReviewService
 from van_article_publishing_system.editorial.review_query import EditorialError, Evidence, utc_now
 from van_article_publishing_system.editorial.workspace import OPEN, Workspace
+from van_article_publishing_system.generation.adapter import document_from_item
 from van_article_publishing_system.operations.alerts import (
     CHANNELS, AlertSettings, dispatch_alerts, flag_overdue_reviews, load_alert_settings, recent_alerts,
 )
@@ -22,6 +23,7 @@ from van_article_publishing_system.publishing.draft_upload import (
     DraftReceipt, DraftUploader, TransportError, UploadError,
 )
 from van_article_publishing_system.publishing.metadata import Metadata
+from van_article_publishing_system.verification import conversions
 from van_article_publishing_system.verification.models import FIELDS
 from van_article_publishing_system.web.reviews import (
     ReviewLog, checked_report, parse_selection, selection_key, source_key,
@@ -193,7 +195,12 @@ class EditorDesk:
     def _apply_source(self, item: CollectedItem):
         """Every step leaves the article blocked if the program stops in between."""
         article = self.ws.review.get(item.item_id)
-        if article.status == "approved":
+        report = self.notes(article.id, article.revision)
+        if report.get("conversion") and (article.status in OPEN or article.status == "approved"):
+            # Keep the former version and its grounds together. Never reapply to a new source.
+            conversions.validate(document_from_item(self.item(article.id)), article.body, article.revision, report)
+            article = self._withdraw_conversions(article, "자동", "editor")
+        elif article.status == "approved":
             metadata = self.ws.metadata(article.id, article.revision)
             article = self.ws.review.reopen(article.id, "자동", "원문이 바뀜")
             if metadata:
@@ -314,11 +321,22 @@ class EditorDesk:
                 can_send=article.status == "approved" and (current is None or current["state"] == "released"),
             )
             detail["problems"] = self._problems(detail)
+            detail["choices"] = self._choices(article, review, detail["item"])
             if detail["problems"]:
                 detail["can_send"] = False
             if review.candidate["decision"] == "excluded" and article.status in OPEN:
                 detail["state"] = "excluded"
             return detail
+
+    @staticmethod
+    def _choices(article, review, item):
+        if not review.current or review.conversion_problem:
+            return []
+        base = review.report.get("conversion", {}).get("base", article.body)
+        try:
+            return conversions.choices(document_from_item(item), base, review.report.get("claims", []))
+        except conversions.ConversionError:
+            return []
 
     def sources(self) -> list[dict] | None:
         try:
@@ -370,6 +388,8 @@ class EditorDesk:
         if detail["metadata"] is None:
             found.append("분류를 아직 고르지 않았습니다. 초안에서 분류를 고르고 저장하세요.")
         review = detail["review_state"]
+        if review.conversion_problem:
+            found.append(review.conversion_problem)
         if not review.current:
             found.append("이 버전의 원문과 대조 기록을 다시 확인하세요.")
         if review.candidate["decision"] != "candidate":
@@ -403,7 +423,8 @@ class EditorDesk:
         except EditorialError:
             raise DeskError("태그는 쉼표로 나누고, 20개까지, 한 개에 80자까지 쓸 수 있습니다.") from None
 
-    def save(self, article_id: str, revision: int, role: str, fields: dict, category: str, tags: str):
+    def save(self, article_id: str, revision: int, role: str, fields: dict, category: str, tags: str,
+             token: str | None = None):
         with self.ws.lock:
             self.check_revision(article_id, revision)
             before = self.view(article_id)
@@ -419,6 +440,8 @@ class EditorDesk:
             if tag_values and not category:
                 raise DeskError("태그를 저장하려면 분류도 골라 주세요.")
             text_changed = any(getattr(before["article"], n) != fields[n] for n in FIELDS)
+            if token is not None and token != before["review_token"]:
+                raise Conflict("대조 근거가 바뀌었습니다. 최신 내용을 확인해 주세요.")
             if not text_changed and before["article"].status not in OPEN:
                 raise DeskError("바뀐 내용이 없습니다. 분류나 태그만 바꾸려면 글도 고쳐야 새 버전이 됩니다.")
             old = before["metadata"]
@@ -435,7 +458,7 @@ class EditorDesk:
                              prior=before["report"] if before["review_state"].current else None)
 
     def recheck(self, article_id: str, revision: int, role: str, token: str | None = None, *,
-                prior: dict | None = None):
+                prior: dict | None = None, conversion: dict | None = None):
         """If checking fails, the version keeps no result and stays blocked."""
         with self.ws.lock:
             article = self.check_revision(article_id, revision)
@@ -451,12 +474,18 @@ class EditorDesk:
                 if prior is None:
                     review = self._review_state(article, self.ws.evidence(article_id, revision))
                     prior = review.report if review.current else None
+                    if prior and not review.conversion_problem:
+                        conversion = prior.get("conversion")
+                base_fields = {**fields, "body": conversion["base"]} if conversion else fields
                 if prior and item.source_type == "foreign_media":
-                    checked = self.pipeline.verify(item, fields, revision, prior=prior)
+                    checked = self.pipeline.verify(item, base_fields, revision, prior=prior)
                 else:
-                    checked = self.pipeline.verify(item, fields, revision)
+                    checked = self.pipeline.verify(item, base_fields, revision)
                 if not isinstance(checked, Checked) or checked.evidence.revision != revision:
                     raise ProcessingError("verification")
+                if conversion:
+                    checked.report["conversion"] = conversion
+                    conversions.validate(document_from_item(item), article.body, revision, checked.report)
             except Exception as exc:
                 code = exc.code if isinstance(exc, ProcessingError) else "verification"
                 self.ws.set_evidence(article_id, Evidence(revision), actor=ROLES[role], role=role)
@@ -467,6 +496,54 @@ class EditorDesk:
                 raise DeskError("내용은 저장했지만 원문 대조에 실패했습니다. ‘다시 대조’를 눌러 주세요.") from None
             self._save_notes(article_id, revision, checked_report(item, checked, fields))
             self.ws.set_evidence(article_id, checked.evidence, actor=ROLES[role], role=role)
+
+    def _edit_body(self, article, body, actor, role):
+        metadata = self.ws.metadata(article.id, article.revision)
+        updated = self.ws.edit(article.id, actor, role, article.revision, body=body)
+        if metadata:
+            self.ws.set_metadata(article.id, updated.revision, metadata, actor=actor, role=role)
+        return updated
+
+    def _withdraw_conversions(self, article, actor, role):
+        data = self.notes(article.id, article.revision)["conversion"]
+        return self._edit_body(article, data["base"], actor, role)
+
+    def convert(self, article_id, revision, role, token, form):
+        """Change only an anchored annotation. A new revision always needs fresh review."""
+        with self.ws.lock:
+            reason = form.get("reason", "")
+            article, review, item = self._decision_context(
+                article_id, revision, role, token, reason)
+            options = self._choices(article, review, item)
+            option = next((o for o in options if str(o.start) == form.get("start")), None)
+            if not option:
+                raise DeskError("현재 본문과 원문에서 같은 수치 구간을 확인하세요.")
+            previous = review.report.get("conversion", {"base": article.body, "rows": []})
+            rows = [r for r in previous["rows"] if r["start"] != option.start]
+            actor = ROLES[role]
+            try:
+                if form.get("action") == "add" and len(rows) == len(previous["rows"]):
+                    keys = {"money": ("rate", "date", "provider", "rounding"),
+                            "time": ("purpose",), "unit": ()}[option.kind]
+                    inputs = {key: form.get(key, "").strip() for key in keys}
+                    result = conversions.calculate(option, inputs)
+                    rows.append({"source": asdict(option.source), "start": option.start, "kind": option.kind,
+                                 "inputs": inputs, "result": result, "reason": reason.strip(),
+                                 "actor": actor, "at": utc_now()})
+                elif form.get("action") != "remove" or len(rows) == len(previous["rows"]):
+                    raise DeskError("병기할 구간이나 취소할 병기를 다시 선택하세요.")
+                body = conversions.render(previous["base"], options, rows)
+            except conversions.ConversionError as exc:
+                raise DeskError(str(exc)) from None
+            updated = self._edit_body(article, body, actor, role)
+            conversion = {"base": previous["base"], "rows": rows, "revision": updated.revision}
+            self.recheck(article_id, updated.revision, role, prior=review.report,
+                         conversion=conversion if rows else None)
+            if form["action"] == "remove":
+                state = self._review_state(updated, self.ws.evidence(article_id, updated.revision))
+                self.reviews.record(updated, state, "remove_conversion", actor, reason, {
+                    "previous_revision": revision, "source": asdict(option.source),
+                })
 
     def _decision_context(self, article_id, revision, role, token, reason):
         article = self.check_revision(article_id, revision)
@@ -519,7 +596,11 @@ class EditorDesk:
             if (article.status != "approved" or role not in ROLES or view["sent"]
                     or view["unresolved"] or view["source_changed"]):
                 raise DeskError("이 버전을 다시 검수할 수 없습니다.")
-            article = self.ws.review.reopen(article_id, ROLES[role], "근거 재검수")
+            if (view["review_state"].current and view["report"].get("conversion")
+                    and not view["review_state"].conversion_problem):
+                article = self._withdraw_conversions(article, ROLES[role], role)
+            else:
+                article = self.ws.review.reopen(article_id, ROLES[role], "근거 재검수")
             if view["metadata"]:
                 self.ws.set_metadata(article_id, article.revision, view["metadata"],
                                      actor=ROLES[role], role=role)
@@ -538,6 +619,8 @@ class EditorDesk:
             if problems:
                 raise DeskError("아직 승인할 수 없습니다. " + problems[0])
             self._decide(article_id, revision, role, "approve")
+            if "conversion" in view["report"]:
+                self.reviews.bind_approval(view["article"], view["review_token"])
 
     def reject(self, article_id: str, revision: int, role: str, reason: str):
         with self.ws.lock:

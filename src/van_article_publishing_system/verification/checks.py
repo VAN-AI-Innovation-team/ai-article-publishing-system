@@ -13,6 +13,7 @@ import difflib
 import re
 
 from .config import Lexicon
+from .conversions import unverified_annotation
 from .entities import organisations, people, same_person, without_legal_form
 from .extract import (
     HANGUL, JOSA, OBJECT, SUBJECT, TARGET, Token, figures, is_korean, quotes, sentences, squash,
@@ -139,6 +140,9 @@ class _Checker:
 
         foreign = is_korean(claim.text) and bool(texts) and not is_korean(" ".join(texts))
         cited_text = "\n".join(variants)
+        if unverified_annotation(claim.text, texts):
+            add("unverified_annotation", "needs_review",
+                "원문에서 확인되지 않는 수치나 병기입니다. 원문 표기를 복원하고 병기 근거를 확인하세요.")
         self._figures(claim, cited_text, add)
         self._names(claim, cited_text, foreign, add)
         self._quotes(index, claim, cited_text, foreign, add)

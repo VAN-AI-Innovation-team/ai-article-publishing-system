@@ -6,6 +6,7 @@ from html import escape
 from urllib.parse import quote
 
 from van_article_publishing_system.editorial.review_query import web_url
+from van_article_publishing_system.verification.conversions import PURPOSES, ROUNDINGS
 from van_article_publishing_system.web.desk import DEMO_SECTIONS, OPEN, ROLES
 from van_article_publishing_system.web.pipeline import is_fictional
 
@@ -40,6 +41,7 @@ ERRORS = {
     "verification": "원문 대조를 끝내지 못했습니다.", "unexpected": "예상하지 못한 오류입니다.",
 }
 NOTICES = {
+    "converted": "병기를 변경하고 새 버전을 대조했습니다. 선별과 번안 확인 후 승인하세요.",
     "selected": "선별 결과를 기록했습니다. 현재 판정과 남은 확인 사항을 살펴보세요.",
     "translated": "이 문장의 번안 확인을 기록했습니다. 최종 승인은 별도입니다.",
     "reopened": "승인을 취소하고 새 버전의 검수를 시작했습니다.",
@@ -330,6 +332,67 @@ def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
 <p class="actions"><button>저장하고 원문과 대조</button></p></form>"""
 
 
+def _conversion_records(report):
+    data = report.get("conversion")
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        return ""
+    out = ""
+    for row in data["rows"]:
+        if not isinstance(row, dict):
+            continue
+        source, result, inputs = (row.get(k) for k in ("source", "result", "inputs"))
+        if not all(isinstance(d, dict) for d in (source, result, inputs)):
+            continue
+        if row.get("kind") == "money":
+            basis = (f'편집 환산 · {result.get("amount")} × {result.get("scale")} {result.get("currency")} · '
+                     f'1단위당 {inputs.get("rate")}원 · {inputs.get("date")} · {inputs.get("provider")} · '
+                     f'{result.get("exact")}원 → {inputs.get("rounding")}원 단위 반올림')
+        elif row.get("kind") == "time":
+            basis = f'{inputs.get("purpose")} · {result.get("zone")} · {result.get("local")} → {result.get("kst")}'
+        else:
+            basis = (f'{result.get("unit")} × {result.get("factor")} → {result.get("target")} · '
+                     '원문 유효숫자에 맞춰 반올림')
+        where = f'{FIELD_NAMES.get(source.get("part"), "")} {source.get("start")}–{source.get("end")}'
+        out += f"""<li><strong>원문 {e(source.get("text"))} → 병기 {e(result.get("display"))}</strong>
+<p>원문 위치 {e(where)} · {e(basis)}</p><p>{e(row.get("reason"))}</p>
+<p>{e(row.get("actor"))} · {e(row.get("at"))}</p></li>"""
+    return f'<h3>저장한 병기와 산출 근거</h3><ul class="facts">{out}</ul>' if out else ""
+
+
+def _conversion_panel(page, v):
+    a, review = v["article"], v["review_state"]
+    saved = _conversion_records(v["report"])
+    if a.status not in OPEN or not v["choices"]:
+        return saved or '<p class="hint">현재 대조한 본문에서 원문과 같은 통화·단위·시각 구간을 찾지 못했습니다.</p>'
+    active = {row["start"] for row in review.report.get("conversion", {}).get("rows", [])}
+    rounds = "".join(f'<option value="{n}">{int(n):,}원</option>' for n in ROUNDINGS)
+    purposes = "".join(f'<option>{p}</option>' for p in PURPOSES)
+    controls = {
+        "unit": '<p class="hint">범위 양끝의 유효숫자에 맞춰 미터법으로 환산합니다.</p>',
+        "time": f'<label>한국시각이 필요한 이유<select name="purpose" required><option value="">선택</option>{purposes}</select></label>',
+        "money": f"""<div class="pair"><label>외화 1단위당 원화 환율<input name="rate" inputmode="decimal" required></label>
+<label>기준일<input type="date" name="date" required></label></div>
+<div class="pair"><label>환율 출처<input name="provider" maxlength="200" required></label>
+<label>반올림 단위<select name="rounding" required><option value="">선택</option>{rounds}</select></label></div>""",
+    }
+    out = ""
+    for choice in v["choices"]:
+        label = e(choice.source.text)
+        if choice.problem:
+            out += f'<p class="hint"><strong>{label}</strong> · {e(choice.problem)}</p>'
+            continue
+        remove = choice.start in active
+        action, button = ("remove", "병기 빼기") if remove else ("add", "계산해 병기")
+        out += f"""<details><summary>{label} · {button}</summary>
+<p class="cite">원문 {e(choice.sentence)}</p><form method="post" action="/conversion">
+{page.hidden(id=a.id, revision=a.revision, review_token=review.token, start=choice.start, action=action)}
+{"" if remove else controls[choice.kind]}
+<label>원문 확인 내용과 판단 사유<input name="reason" maxlength="1000" required></label>
+<p class="actions"><button class="plain">{button} 후 새 버전 저장</button></p></form></details>"""
+    return saved + """<p class="hint">필요한 값만 선택하세요. 초안 수정은 먼저 저장하세요.
+본문이나 원문이 바뀌면 기존 병기는 다시 확인해야 합니다. 근거를 바꾸려면 병기를 빼고 다시 추가하세요.</p>""" + out
+
+
 def _decision(page: Page, v: dict, editing: bool, reason: str) -> str:
     article, receipt = v["article"], v["receipt"]
     ids = page.hidden(id=article.id, revision=article.revision)
@@ -407,6 +470,9 @@ def _review_history(history) -> str:
                                for k, v in result["values"].items()
                                if k in RULE_FACTS and k != "source_type" and v is not None)
             basis = " · ".join(filter(None, (data["title"], values, _rule_reason(data["basis"]))))
+        elif event["action"] == "remove_conversion":
+            label = "본문 병기 취소"
+            basis = f'버전 {data["previous_revision"]} · {data["source"]["text"]}'
         else:
             label = f'{FIELD_NAMES[data["field"]]} 번안 확인'
             basis = data["text"] + " ← " + " / ".join(s["text"] for s in data["spans"])
@@ -456,7 +522,8 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
     return f"""<p class="back"><a href="/">← 검수 목록</a></p>
 <div class="head"><div><h1>{e(a.title)}</h1><p class="meta">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}<span>버전 {a.revision}</span></p>{news}</div>
 <p class="jump"><a href="#h-source">원문 ↓</a> <a href="#h-facts">대조 결과 ↓</a> <a href="#decision">결정 ↓</a></p></div>{alert}{kept}
-<div class="cols"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
+<div class="cols"><div class="stack"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
+<section class="panel" id="conversion"><h2>본문 수치·한국시각 병기</h2>{_conversion_panel(page, v)}</section></div>
 <div class="stack"><section class="panel" aria-labelledby="h-source"><h2 id="h-source">원문</h2>{_source(v)}</section>
 <section class="panel" id="selection"><h2>기사 선별</h2>{news}{_selection(page, v)}</section>
 <section class="panel" aria-labelledby="h-facts"><div class="head"><h2 id="h-facts">원문 대조 결과</h2>{recheck}</div>
@@ -466,7 +533,7 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
 <p class="hint">제목 단어가 겹쳐 자동으로 찾은 제안입니다. 같은 사안인지는 사람이 판단하세요.</p>{_related(related)}</section>
 <section class="panel" aria-labelledby="h-cards"><h2 id="h-cards">사실 카드</h2><details><summary>원문에서 뽑은 사실 {len(notes.get("facts", []))}개 보기</summary>{_fact_cards(notes)}</details></section></div>
 <div class="cols"><section class="panel" id="decision" aria-labelledby="h-dec"><h2 id="h-dec">결정</h2>{_decision(page, v, editing, reason)}</section>
-<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2><h3>선별과 번안 확인</h3>{_review_history(v["review_state"].history)}{_timeline(v)}{flag}</section></div>"""
+<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2><h3>선별과 번안 확인 · 병기 취소</h3>{_review_history(v["review_state"].history)}{_timeline(v)}{flag}</section></div>"""
 
 
 # --- other screens ---
@@ -480,7 +547,7 @@ def evidence(v: dict) -> str:
 <p class="jump"><a href="{e(link(a.id))}">기사 화면으로 가기</a></p></div>
 <div class="cols"><section class="panel"><h2>버전 {a.revision} 초안</h2><dl class="read"><dt>제목</dt><dd class="big">{e(a.title)}</dd>
 <dt>리드</dt><dd>{e(a.lead)}</dd><dt>본문</dt><dd>{paragraphs(a.body)}</dd><dt>요약</dt><dd>{e(a.summary)}</dd></dl></section>
-<div class="stack"><section class="panel"><h2>원문</h2>{_source(v)}{changed}</section>
+<div class="stack"><section class="panel"><h2>원문</h2>{_source(v)}{changed}{_conversion_records(v["report"])}</section>
 <section class="panel"><h2>원문 대조 결과</h2>{_checks(v)}<h3>이 버전의 대조 이력</h3>{_check_history(v["checks"])}<h3>이 버전의 선별과 번안 확인</h3>{_review_history(v["decisions"])}</section></div></div>"""
 
 
