@@ -1,0 +1,12 @@
+confirmed: false
+# 편집 구성 참고용(%). 분류, 후보 선정, 발행량에 사용하지 않는다.
+category_mix: {politics: 30, international: 20, economy: 30, humanities: 5, literature: 5, other: 10}
+
+# 분야 안에서 승인된 문체 메모를 참고할 상대 비중(%). 자료 자체는 별도 관리.
+reference_weights:
+  politics: {R1: 20, R2: 50, R3: 10, R4: 10, R5: 10}
+  international: {R2: 40, R8: 60}
+  economy: {R4: 30, R9: 70}
+  humanities: {R6: 70, R7: 30}
+  literature: {R6: 30, R7: 70}
+  other: {R1: 40, R2: 40, R9: 20}

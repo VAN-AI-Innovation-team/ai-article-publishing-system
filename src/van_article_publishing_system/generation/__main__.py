@@ -40,9 +40,13 @@ def main(argv=None) -> int:
     for r in results:
         print(f"[{r.status}] {r.document.item_id} · 분야 {r.classification.category or '미정'}"
               f" · 유형 {r.classification.article_type or '미정'} · 작성 {r.provider}")
+        print(f"  분류 [{r.classification.status}] {r.classification.reason}")
         print(f"  사실 {len(r.facts.facts)}건, 샘플 설정: {', '.join(r.unconfirmed_config) or '없음'}")
         for name, text in r.article_fields().items():
             print(f"  {name}: {text}")
+        for key, rows in r.review.items():
+            for row in rows:
+                print(f"  [내부 검수] {key}: {row}")
         for f in r.report.findings:
             print(f"  - {f.severity} {f.code}: {f.message}")
     return 0

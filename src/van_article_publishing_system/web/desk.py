@@ -31,8 +31,9 @@ from van_article_publishing_system.web.reviews import (
 from van_article_publishing_system.web.pipeline import ROOT, Checked, Excluded, NewsPipeline, ProcessingError
 
 # Demo placeholders, NOT real CMS sections. The CMS owner must supply the real mapping.
-# The names are lane B's sample categories (config/ai_processing/categories.yaml).
-DEMO_SECTIONS = {"경제·산업": 9001, "정치·정책": 9002, "사회": 9003, "과학·기술": 9004, "문화·스포츠": 9005}
+# Keep existing choices and their payload IDs for saved articles and retries.
+DEMO_SECTIONS = {"경제": 9001, "정치": 9002, "국제": 9006, "인문학": 9007, "문학/책": 9008, "나머지": 9009,
+                 "경제·산업": 9001, "정치·정책": 9002, "사회": 9003, "과학·기술": 9004, "문화·스포츠": 9005}
 ROLES = {"editor": "데모 편집자", "approver": "데모 승인자"}
 CMS_MODES = ("ok", "authentication", "no_response")
 ALERTS = ROOT / "config" / "alerts.yaml"
