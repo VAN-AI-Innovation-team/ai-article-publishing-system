@@ -22,6 +22,7 @@ from van_article_publishing_system.collection.pipeline import ineligible_reasons
 from van_article_publishing_system.collection.storage import CollectionStore, StorageError, canonical_url
 from van_article_publishing_system.editorial.review_query import Evidence
 from van_article_publishing_system.generation import adapter
+from van_article_publishing_system.generation.classify import Classification, classify
 from van_article_publishing_system.generation.facts import split_document
 from van_article_publishing_system.generation.pipeline import (
     MAX_SENTENCE_CHARS, MAX_SENTENCES, Settings, load_settings, process,
@@ -169,12 +170,13 @@ class NewsPipeline:
         self.results.save(result)
         if result.draft is None:
             raise ProcessingError("generation_failed")
-        labels = {key: label for key, label, _ in self.settings.categories.categories}
         kind = result.classification
         notes = {
             "candidate": {"decision": decision.decision, "reason": decision.reason,
                           "values": asdict(self.selection_facts(item))},
-            "category": {"label": labels.get(kind.category), "reason": kind.reason},
+            "category": {"label": kind.category_label, "reason": kind.category_reason},
+            "generation": {"provider": result.provider, "style": result.style.to_dict(),
+                           "review": result.review, "classification": kind.to_dict()},
             "facts": [{"kind": f.kind, "text": f.text, "sentence": next(
                 s.span.text for s in result.facts.sentences if s.id == f.sentence_id)}
                 for f in result.facts.facts if f.kind != "event"],
@@ -182,7 +184,7 @@ class NewsPipeline:
             "planted": canonical_url(item.original_url) in self.planted,
         }
         return DraftPackage(result.article_fields(),
-                            _checked(document, result.draft, result.report, 1), notes)
+                            _checked(document, result.draft, result.report, 1, kind), notes)
 
     def selection_facts(self, item: CollectedItem) -> NewsEvidence:
         known = self.news_evidence.get(canonical_url(item.original_url), NewsEvidence())
@@ -205,9 +207,10 @@ class NewsPipeline:
         if prior and item.source_type == "foreign_media":
             draft = retain_citations(draft, fields, document, prior)
         report = verify_draft(draft, document, self.settings.lexicon, self.settings.names)
-        report = Report((*check_expressions(draft, self.settings.expressions), *report.findings),
-                        report.checked_claims)
-        return _checked(document, draft, report, revision)
+        kind = classify(document, self.settings.categories)
+        report = Report((*kind.restrictions(), *check_expressions(draft, self.settings.expressions),
+                         *report.findings), report.checked_claims)
+        return _checked(document, draft, report, revision, kind)
 
 
 def retain_citations(draft: Draft, fields, document, prior) -> Draft:
@@ -257,7 +260,8 @@ def draft_from_text(fields: Mapping[str, str], document: SourceDocument, setting
     return Draft(tuple(claims))
 
 
-def _checked(document: SourceDocument, draft: Draft, report: Report, revision: int) -> Checked:
+def _checked(document: SourceDocument, draft: Draft, report: Report, revision: int,
+             kind: Classification) -> Checked:
     evidence = adapter.evidence(document, draft, report, revision=revision)
     if evidence.status == "normal" and report.status != "normal":
         raise ProcessingError("verification")  # the gate must never be looser than the checker
@@ -269,7 +273,7 @@ def _checked(document: SourceDocument, draft: Draft, report: Report, revision: i
         "problems": [_problem(f) for f in report.findings if f.claim == index and f.severity != "info"],
     } for index, claim in enumerate(draft.claims)]
     general = [_problem(f) for f in report.findings if f.claim is None and f.severity != "info"]
-    return Checked(evidence, {"claims": claims, "general": general})
+    return Checked(evidence, {"claims": claims, "general": general, "classification": kind.to_dict()})
 
 
 def _problem(finding) -> dict:

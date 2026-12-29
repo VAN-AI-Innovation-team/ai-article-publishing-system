@@ -299,6 +299,40 @@ def _source(v: dict) -> str:
 <h3>{e(item.title)}</h3><div class="text">{paragraphs(item.body_text)}</div>"""
 
 
+def _guidance(v: dict) -> str:
+    kind = v["report"].get("classification")
+    generated = v["notes"].get("generation")
+    if not kind and not generated:
+        return ""  # Older drafts have only the category hint.
+    result = '<section class="panel"><h2>자동 분류와 작성 지침</h2>'
+    if kind:
+        signals = []
+        for key, parts in kind["category_evidence"].items():
+            terms = " · ".join(f'{FIELD_NAMES[p]} {e(", ".join(words))}'
+                               for p, words in parts.items() if words)
+            signals.append(f'{e(key)} {e(kind["scores"][key])}점 · {terms}')
+        evidence = kind["type_evidence"]
+        for parts in evidence["markers"].values():
+            signals.extend(f'{FIELD_NAMES[p]} 표지 {e(marker)}' for p, marker in parts.items())
+        result += f"""<p>분야 <strong>{e(kind["category_label"] or "미분류")}</strong> · {e(kind["category_reason"])}</p>
+<p>유형 <strong>{e(kind["type_label"] or "미정")}</strong> · {e(kind["type_reason"])}</p>
+<details><summary>분류 근거</summary><p>출처 유형 {e(evidence["source_type"] or "미상")}</p>
+<p>{"<br>".join(signals)}</p></details>"""
+    if generated:
+        initial, style = generated["classification"], generated["style"]
+        refs = ", ".join(f'{r["id"]} {r["weight"]}%' for r in style["references"])
+        if generated["provider"] == "extractive-offline":
+            refs = "원문 발췌 방식으로 문체 참고 없음"
+        rules = "".join(f"<li>{e(line)}</li>" for line in style["instructions"])
+        result += f"""<details><summary>최초 초안 작성 기준 · {e(initial["category_label"] or "미분류")} · {e(initial["type_label"] or "미정")}</summary>
+<p>생성기 {e(generated["provider"])} · 참고 자료 {e(refs or "승인 자료 없음")}</p><ul class="problems">{rules}</ul></details>
+<h3>최초 초안 검수 메모</h3><p class="hint">공개 본문에서 제외됩니다. 핵심 주장 근거는 원문 대조 결과에서 문장별로 확인하세요.</p>"""
+        for key, label in (("unverified", "미확인 사항"), ("notation_exceptions", "표기 예외")):
+            values = generated["review"].get(key, [])
+            result += f'<p>{label} · {e(" / ".join(values) or "기록 없음")}</p>'
+    return result + "</section>"
+
+
 def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
     article, metadata = v["article"], v["metadata"]
     values = typed or {
@@ -315,7 +349,12 @@ def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
 <dt>분류</dt><dd>{e(values["category"]) or "없음"}</dd><dt>태그</dt><dd>{tags}</dd></dl>{reopen}"""
     options = '<option value="">고르세요</option>' + "".join(
         f'<option{" selected" if name == values["category"] else ""}>{e(name)}</option>' for name in DEMO_SECTIONS)
-    suggested = v["notes"].get("category", {})
+    kind = v["report"].get("classification")
+    suggested = {}
+    if kind:
+        suggested = {"label": kind["category_label"], "reason": kind["category_reason"]}
+    elif "generation" not in v["notes"]:
+        suggested = v["notes"].get("category", {})
     hint = (f'자동 분류 제안: {e(suggested["label"])}. ' if suggested.get("label")
             else f'자동 분류 제안 없음({e(suggested["reason"])}). ' if suggested.get("reason") else "")
     return f"""<form id="draft" method="post" action="/save">{page.hidden(id=article.id, revision=article.revision, review_token=v["review_token"])}
@@ -523,6 +562,7 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
 <div class="head"><div><h1>{e(a.title)}</h1><p class="meta">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}<span>버전 {a.revision}</span></p>{news}</div>
 <p class="jump"><a href="#h-source">원문 ↓</a> <a href="#h-facts">대조 결과 ↓</a> <a href="#decision">결정 ↓</a></p></div>{alert}{kept}
 <div class="cols"><div class="stack"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
+{_guidance(v)}
 <section class="panel" id="conversion"><h2>본문 수치·한국시각 병기</h2>{_conversion_panel(page, v)}</section></div>
 <div class="stack"><section class="panel" aria-labelledby="h-source"><h2 id="h-source">원문</h2>{_source(v)}</section>
 <section class="panel" id="selection"><h2>기사 선별</h2>{news}{_selection(page, v)}</section>

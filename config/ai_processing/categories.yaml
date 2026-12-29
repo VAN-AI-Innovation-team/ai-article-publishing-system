@@ -1,29 +1,39 @@
-# [샘플] 분야·유형 분류 기준. 분야 이름과 핵심어는 편집부 확정 전 예시.
-# 유형 두 가지는 PLAN.md의 1차 범위(외신 번안형, 보도자료 전환형)를 따름.
+# 서로 다른 핵심어를 제목과 본문에서 각각 한 번씩 센다. 편집 비중은 별도 관리.
 confirmed: false
-title_weight: 3   # 제목에 나온 핵심어의 가중치
-min_score: 3      # 이보다 낮으면 분야 미정
-min_margin: 2     # 1위와 2위의 점수 차가 이보다 작으면 분야 미정
+title_weight: 3
+min_score: 3
+min_margin: 2
 categories:
-  - id: economy
-    label: 경제·산업
-    keywords: [매출, 영업이익, 투자, 수출, 공장, 반도체, 증시, 금리, 환율, 실적, 신제품, revenue, investment]
   - id: politics
-    label: 정치·정책
-    keywords: [국회, 의원, 법안, 정당, 선거, 대통령, 장관, 정책, 개정안, parliament, election]
-  - id: society
-    label: 사회
-    keywords: [경찰, 검찰, 법원, 재판, 사고, 화재, 학교, 노동자, 피해자, police, court]
-  - id: tech
-    label: 과학·기술
-    keywords: [인공지능, AI, 연구팀, 논문, 우주, 로봇, 소프트웨어, 플랫폼, 기술, research]
-  - id: culture
-    label: 문화·스포츠
-    keywords: [영화, 공연, 전시, 음악, 드라마, 경기, 선수, 감독, 축제, film, concert]
+    label: 정치
+    keywords: [정치, 국회, 의원, 법안, 정당, 선거, 대통령, 장관, 정책, 개정안, 여당, 야당, 총선, parliament, election, elections, president, legislature]
+  - id: international
+    label: 국제
+    keywords: [국제, 정상회담, 외교, 유엔, 안보리, 대사관, 국경, 휴전, 전쟁, 조약, summit, diplomacy, diplomatic, ceasefire, treaty, United Nations]
+  - id: economy
+    label: 경제
+    keywords: [경제, 매출, 영업이익, 투자, 수출, 공장, 반도체, 증시, 금리, 환율, 실적, 신제품, 물가, 주가, GDP, economy, revenue, invest, investment, inflation, exports, interest rates]
+  - id: humanities
+    label: 인문학
+    keywords: [인문학, 철학, 역사, 사상, 윤리학, 고고학, 언어학, 미학, 인류학, humanities, philosophy, history, archaeology]
+  - id: literature
+    label: 문학/책
+    keywords: [문학, 소설, 시집, 신간, 서평, 출간, 작가, 출판, 문예, 산문집, 책, novel, literature, book, books, poetry]
+  - id: other
+    label: 나머지
+    keywords: [사회, 경찰, 검찰, 법원, 재판, 사고, 화재, 학교, 노동자, 피해자, 과학, 인공지능, AI, 우주, 로봇, 소프트웨어, 기술, 문화, 영화, 공연, 전시, 음악, 드라마, 스포츠, 선수, 축제, 날씨, 기상, 지진, 폭우, police, court, research, science, sports, film, concert, weather]
+
+# 등록 출처가 뒷받침하는 두 유형만 생성 지원. 명시적인 형식 표지는 별도 판정.
 types:
-  - source_type: foreign_media
-    id: foreign_adaptation
-    label: 외신 번안형
-  - source_type: domestic_press_release
-    id: press_release
-    label: 보도자료 전환형
+  - id: foreign_adaptation
+    label: 외신 번안
+    source_type: foreign_media
+  - id: press_release
+    label: 보도자료 전환
+    source_type: domestic_press_release
+  - id: breaking
+    label: 속보·단신
+    markers: [속보, 단신, 긴급, breaking news, breaking, news brief, brief]
+  - id: data
+    label: 데이터 기사
+    markers: [데이터 기사, 데이터기사, 데이터 분석, 데이터로 본, 데이터로 보는, 데이터, 통계로 본, data analysis, data journalism, data]
