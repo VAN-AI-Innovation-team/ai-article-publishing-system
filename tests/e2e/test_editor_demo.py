@@ -153,6 +153,52 @@ def test_clean_article_reaches_the_mock_cms(server, web):
     assert web.post("/save", **fields(server, key, title="새 제목"))[0] == 422
 
 
+def test_selective_conversions_from_the_review_page_to_draft(server, web):
+    desk = server.desk
+    key = find(desk, "해오름시립도서관 겨울방학부터 밤")
+    path = f"/article?id={key}"
+    original = fields(server, key)["body"]
+    assert "약 " not in original
+    assert web.post("/save", **fields(server, key))[0] == 303
+    assert select_article(server, web, key)[0] == 303
+
+    def form_for(text):
+        html = web.get(path)
+        forms = re.findall(r'<form method="post" action="/conversion">(.*?)</form>', html, re.S)
+        hidden = [dict(re.findall(r'type="hidden" name="(\w+)" value="([^"]*)"', f)) for f in forms]
+        return next(f for f in hidden if f["start"] == str(original.index(text)))
+
+    money = form_for("25.50 USD")
+    data = {"reason": "내부 검수 기록", "provider": "합성 <자료>", "date": "2026-12-28", "rounding": "1"}
+    assert web.request("POST", "/conversion", {**money, **data, "csrf": "wrong"})[0] == 403
+    status, page = web.post("/conversion", **money, **data)
+    assert status == 422 and "원화 환율" in page
+    assert web.post("/conversion", **money, **data, rate="3", result="1234567")[0] == 303
+    assert web.post("/conversion", **money, **data, rate="4")[0] == 409
+    html = web.get(path)
+    assert "25.50 USD(약 77원)" in html and "합성 &lt;자료&gt;" in html and "1234567" not in html
+    assert "편집 환산" in web.get(f"/evidence?id={key}&revision=2")
+    clock = form_for("18:30")
+    assert web.post("/conversion", **clock, reason="불명확")[0] == 422
+    assert web.post("/conversion", **clock, purpose="마감", reason="접수 마감")[0] == 303
+    unit = form_for("1.20~2.50마일")
+    assert web.post("/conversion", **unit, reason="독자가 코스 길이를 비교")[0] == 303
+    current = fields(server, key)
+    assert current["revision"] == 4
+    assert web.post("/recheck", **current)[0] == 303
+    web.role("approver")
+    assert web.post("/approve", **fields(server, key))[0] == 422  # selection needs a fresh review
+    assert select_article(server, web, key)[0] == 303
+    assert send(server, web, key) == 422
+    assert web.post("/approve", **fields(server, key))[0] == 303
+    assert send(server, web, key) == 303
+    payload = desk.cms.drafts()[0]["payload"]
+    assert payload["body"] == current["body"] and payload["status"] == "draft"
+    assert "1.20~2.50마일(약 1.93~4.02km)" in payload["body"]
+    assert "18:30(한국시간 2027년 2월 11일 08:30)" in payload["body"]
+    assert "내부 검수 기록" not in str(payload) and "합성" not in str(payload)
+
+
 def test_altered_figure_and_name_block_until_fixed(server, web):
     key = find(server.desk, BUS)
     page = web.get(f"/article?id={key}")

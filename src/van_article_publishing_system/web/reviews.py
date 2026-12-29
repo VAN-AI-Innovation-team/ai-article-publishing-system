@@ -10,6 +10,7 @@ from secrets import token_hex
 from van_article_publishing_system.editorial.review_query import Evidence, utc_now
 from van_article_publishing_system.generation.adapter import document_from_item
 from van_article_publishing_system.processing.candidates import NewsEvidence
+from van_article_publishing_system.verification import conversions
 from van_article_publishing_system.verification.models import FIELDS, Span
 
 
@@ -42,10 +43,11 @@ class ReviewState:
     token: str
     scope: str
     current: bool
+    conversion_problem: str = ""
 
     @property
     def eligible(self):
-        return self.current and self.candidate["decision"] == "candidate"
+        return self.current and not self.conversion_problem and self.candidate["decision"] == "candidate"
 
 
 class ReviewLog:
@@ -60,7 +62,17 @@ class ReviewLog:
                 );
                 CREATE INDEX IF NOT EXISTS review_decisions_by_article
                     ON review_decisions(article_id, id);
+                CREATE TABLE IF NOT EXISTS conversion_approvals (
+                    article_id TEXT NOT NULL, revision INTEGER NOT NULL, token TEXT NOT NULL,
+                    PRIMARY KEY(article_id, revision)
+                );
             """)
+
+    def bind_approval(self, article, token):
+        # A crash before this write (or a lower-level status change) must block upload.
+        with closing(self.ws.connect()) as db, db:
+            db.execute("INSERT INTO conversion_approvals VALUES (?, ?, ?)",
+                       (article.id, article.revision, token))
 
     def history(self, article_id):
         with closing(self.ws.connect()) as db:
@@ -99,12 +111,28 @@ class ReviewLog:
                 candidate = {"decision": result.decision, "reason": result.reason,
                              "values": asdict(pipeline.selection_facts(item))}
 
-        if current and item.source_type == "foreign_media":
+        problem = ""
+        # Also check older saved reports which predate the annotation finding.
+        if current and any(conversions.unverified_annotation(c["text"], c["sources"])
+                           for c in report.get("claims", [])):
+            problem = "대조 문장에 원문에서 확인되지 않는 수치·병기가 있습니다."
+        if current and "conversion" in report:
+            try:
+                conversions.validate(document_from_item(item), article.body, article.revision, report)
+            except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+                problem = "병기의 원문 구간·산출 근거·계산 결과를 다시 확인하세요."
+            if article.status == "approved":
+                with closing(self.ws.connect()) as db:
+                    bound = db.execute("SELECT token FROM conversion_approvals WHERE article_id=? AND revision=?",
+                                       (article.id, article.revision)).fetchone()
+                if not bound or bound[0] != token:
+                    problem = "이 병기 근거에 대한 최종 승인이 없습니다. 승인을 취소하고 다시 검수하세요."
+        if current and not problem and item.source_type == "foreign_media":
             # A selection change also starts a new round of translation checks.
             confirmed = {h["data"]["index"] for h in history if h["action"] == "translation"
                          and h["scope"] == scope and (not selection or h["id"] > selection["id"])}
             evidence = apply_translations(item, report, evidence, confirmed)
-        return ReviewState(evidence, candidate, report, history, token, scope, current)
+        return ReviewState(evidence, candidate, report, history, token, scope, current, problem)
 
 
 def apply_translations(item, report, evidence, confirmed):
