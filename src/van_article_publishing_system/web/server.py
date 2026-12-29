@@ -228,7 +228,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refused(400, "없는 상태입니다.")
             desk.cms.mode = form["mode"]
             self._redirect("/cms", "mode")
-        elif path in ("/save", "/approve", "/reject", "/send", "/recheck", "/flag", "/reconcile"):
+        elif path in ("/save", "/approve", "/reject", "/send", "/recheck", "/flag", "/reconcile",
+                      "/selection", "/translation", "/reopen"):
             self._change(path, form)
         else:
             raise Refused(404, "없는 기능입니다.")
@@ -236,7 +237,9 @@ class Handler(BaseHTTPRequestHandler):
     def _change(self, path: str, form: dict[str, str]):
         desk = self.server.desk
         article_id = self._known(form.get("id", ""))
-        revision = int(form["revision"]) if form.get("revision", "").isdecimal() else 0
+        number = form.get("revision", "")
+        revision = int(number) if number.isdecimal() and len(number) < 10 else 0
+        token = form.get("review_token", "")
         fields = {n: form[n] for n in FIELDS if n in form}
         typed = {**fields, "category": form.get("category", ""), "tags": form.get("tags", "")}
         complete = len(fields) == len(FIELDS)
@@ -247,13 +250,25 @@ class Handler(BaseHTTPRequestHandler):
                     raise Refused(400, "잘못된 요청입니다.")
                 desk.save(article_id, revision, self.role, fields, typed["category"].strip(), typed["tags"])
                 code = "saved"
+            elif path == "/selection":
+                desk.select(article_id, revision, self.role, token, reason, form)
+                code = "selected"
+            elif path == "/translation":
+                index = form.get("index", "")
+                if not index.isdecimal() or len(index) > 5:
+                    raise DeskError("확인할 문장을 선택하세요.")
+                desk.confirm_translation(article_id, revision, self.role, token, int(index), reason)
+                code = "translated"
+            elif path == "/reopen":
+                desk.reopen(article_id, revision, self.role)
+                code = "reopened"
             elif path in ("/approve", "/reject"):
                 with desk.ws.lock:
                     desk.check_revision(article_id, revision)
                     if complete and desk.has_unsaved(article_id, fields, typed["category"], typed["tags"]):
                         raise DeskError("저장하지 않은 수정이 있습니다. 먼저 저장하고 대조 결과를 확인해 주세요.")
                     if path == "/approve":
-                        desk.approve(article_id, revision, self.role)
+                        desk.approve(article_id, revision, self.role, token)
                     else:
                         desk.reject(article_id, revision, self.role, reason)
                 code = "approved" if path == "/approve" else "rejected"
@@ -261,7 +276,7 @@ class Handler(BaseHTTPRequestHandler):
                 desk.send(article_id, revision, self.role)
                 code = "sent"
             elif path == "/recheck":
-                desk.recheck(article_id, revision, self.role)
+                desk.recheck(article_id, revision, self.role, token)
                 code = "checked"
             elif path == "/reconcile":
                 desk.reconcile(article_id, revision, self.role, form.get("found") == "yes", form.get("cms_id", ""))
@@ -276,6 +291,7 @@ class Handler(BaseHTTPRequestHandler):
             # Keep typed text unless the save already happened (then a new revision exists).
             current = desk.ws.review.get(article_id)
             keep = typed if complete and current.revision == revision else None
-            self._article(article_id, status=422, error=text, typed=keep, reason=reason)
+            self._article(article_id, status=422, error=text, typed=keep,
+                          reason=reason if path == "/reject" else "")
         else:
             self._redirect(pages.link(article_id), code)

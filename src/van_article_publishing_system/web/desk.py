@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Lock
 
@@ -23,6 +23,9 @@ from van_article_publishing_system.publishing.draft_upload import (
 )
 from van_article_publishing_system.publishing.metadata import Metadata
 from van_article_publishing_system.verification.models import FIELDS
+from van_article_publishing_system.web.reviews import (
+    ReviewLog, checked_report, parse_selection, selection_key, source_key,
+)
 from van_article_publishing_system.web.pipeline import ROOT, Checked, Excluded, NewsPipeline, ProcessingError
 
 # Demo placeholders, NOT real CMS sections. The CMS owner must supply the real mapping.
@@ -75,7 +78,8 @@ class EditorDesk:
                  alerts: AlertSettings | None = None):
         self.pipeline = pipeline
         self.alerts = alerts or load_alert_settings(ALERTS)
-        self.ws = Workspace(SQLiteReviewService(db_path), db_path)
+        self.ws = Workspace(SQLiteReviewService(db_path), db_path, review_policy=self._review_state)
+        self.reviews = ReviewLog(self.ws)
         self.cms = StoredMockCms(self.ws)
         self.uploader = DraftUploader(self.ws, self.cms, DEMO_SECTIONS)
         self.metrics = Metrics(self.ws)
@@ -147,8 +151,11 @@ class EditorDesk:
             if not all(draft.fields[name].strip() for name in FIELDS):
                 self._processing_failed(item.item_id, ProcessingError("incomplete_draft"))
                 return "failed"
-            self._save_notes(item.item_id, 0, draft.notes)
-            self._save_notes(item.item_id, 1, draft.checked.report)
+            notes = dict(draft.notes)
+            if hasattr(self.pipeline, "selection_facts"):
+                notes["selection_key"] = selection_key(self.pipeline, item)
+            self._save_notes(item.item_id, 0, notes)
+            self._save_notes(item.item_id, 1, checked_report(item, draft.checked, draft.fields))
             self.ws.submit(Article(item.item_id, *(draft.fields[n] for n in FIELDS)),
                            evidence=draft.checked.evidence)
         return "drafted"
@@ -164,12 +171,10 @@ class EditorDesk:
 
     def _source_changed(self, item: CollectedItem) -> bool:
         """An outlet corrected its article: earlier checks and approvals no longer count."""
-        def content(i):
-            return (i.title, i.body_text, i.published_at, i.original_url, i.source_name)
         with self.ws.lock:
             waiting = self.pending_source(item.item_id)
             old = waiting or self.item(item.item_id)
-            is_new = not old or content(old) != content(item)
+            is_new = not old or source_key(old) != source_key(item)
             if not is_new and waiting is None:
                 return False
             if is_new:
@@ -270,6 +275,7 @@ class EditorDesk:
             facts = checks[-1]["evidence"].facts if checks else ()
             return {
                 "article": article, "current": current.revision, "item": self.item(article_id),
+                "decisions": [h for h in self.reviews.history(article_id) if h["revision"] == revision],
                 "facts": facts, "fact_statuses": tuple(f.effective_status for f in facts),
                 "report": self.notes(article_id, revision) if facts else {},
                 "checks": [c for c in self.metrics.checks(article_id) if c["revision"] == revision],
@@ -282,18 +288,24 @@ class EditorDesk:
     def exists(self, article_id: str) -> bool:
         return article_id in self.ws.ids()
 
+    def _review_state(self, article, evidence):
+        return self.reviews.state(article, evidence, self.item(article.id), self.notes(article.id),
+                                  self.notes(article.id, article.revision), self.pipeline,
+                                  self.pending_source(article.id) is not None)
+
     def view(self, article_id: str) -> dict:
         with self.ws.lock:
             detail = self.ws.detail(article_id)
             article = detail["article"]
+            review = detail["review_state"]
             receipt = self.uploader.receipt(article_id)
             current = receipt if receipt and receipt["revision"] == article.revision else None
             detail.update(
                 item=self.item(article_id), receipt=receipt,
                 state=self._state(article, receipt),
                 source_changed=self.pending_source(article_id) is not None,
-                notes=self.notes(article_id),
-                report=self.notes(article_id, article.revision) if detail["sources"] else {},
+                notes={**self.notes(article_id), "candidate": review.candidate},
+                review_token=review.token, report=review.report if detail["sources"] else {},
                 waiting_since=self.ws.waiting_since(article_id),
                 checks=self.metrics.checks(article_id),
                 events=self.ws.audit.history(article_id),
@@ -302,6 +314,10 @@ class EditorDesk:
                 can_send=article.status == "approved" and (current is None or current["state"] == "released"),
             )
             detail["problems"] = self._problems(detail)
+            if detail["problems"]:
+                detail["can_send"] = False
+            if review.candidate["decision"] == "excluded" and article.status in OPEN:
+                detail["state"] = "excluded"
             return detail
 
     def sources(self) -> list[dict] | None:
@@ -353,6 +369,11 @@ class EditorDesk:
             found.append("사실 카드와 원문 출처가 연결되지 않았습니다.")
         if detail["metadata"] is None:
             found.append("분류를 아직 고르지 않았습니다. 초안에서 분류를 고르고 저장하세요.")
+        review = detail["review_state"]
+        if not review.current:
+            found.append("이 버전의 원문과 대조 기록을 다시 확인하세요.")
+        if review.candidate["decision"] != "candidate":
+            found.append("기사 선별이 끝나지 않았거나 제외된 기사입니다. 선별 근거를 확인하세요.")
         return found
 
     def views(self) -> list[dict]:
@@ -410,17 +431,30 @@ class EditorDesk:
                                      Metadata(category, tag_values, old.thumbnail if old else None),
                                      actor=actor, role=role)
             if text_changed:
-                self.recheck(article_id, article.revision, role)
+                self.recheck(article_id, article.revision, role,
+                             prior=before["report"] if before["review_state"].current else None)
 
-    def recheck(self, article_id: str, revision: int, role: str):
+    def recheck(self, article_id: str, revision: int, role: str, token: str | None = None, *,
+                prior: dict | None = None):
         """If checking fails, the version keeps no result and stays blocked."""
         with self.ws.lock:
             article = self.check_revision(article_id, revision)
+            if token is not None and token != self.view(article_id)["review_token"]:
+                raise Conflict("선별 또는 대조 근거가 바뀌었습니다. 최신 내용을 확인하세요.")
+            if article.status not in OPEN or role not in ROLES:
+                raise DeskError("검수 중인 버전만 다시 대조할 수 있습니다.")
             item = self.item(article_id)
             if item is None:
                 raise DeskError("원문이 없어 대조할 수 없습니다.")
             try:
-                checked = self.pipeline.verify(item, {n: getattr(article, n) for n in FIELDS}, revision)
+                fields = {n: getattr(article, n) for n in FIELDS}
+                if prior is None:
+                    review = self._review_state(article, self.ws.evidence(article_id, revision))
+                    prior = review.report if review.current else None
+                if prior and item.source_type == "foreign_media":
+                    checked = self.pipeline.verify(item, fields, revision, prior=prior)
+                else:
+                    checked = self.pipeline.verify(item, fields, revision)
                 if not isinstance(checked, Checked) or checked.evidence.revision != revision:
                     raise ProcessingError("verification")
             except Exception as exc:
@@ -431,15 +465,76 @@ class EditorDesk:
                                      evidence_ref=f"revision:{revision}")
                 self._deliver_alerts()
                 raise DeskError("내용은 저장했지만 원문 대조에 실패했습니다. ‘다시 대조’를 눌러 주세요.") from None
-            self._save_notes(article_id, revision, checked.report)
+            self._save_notes(article_id, revision, checked_report(item, checked, fields))
             self.ws.set_evidence(article_id, checked.evidence, actor=ROLES[role], role=role)
 
-    def approve(self, article_id: str, revision: int, role: str):
+    def _decision_context(self, article_id, revision, role, token, reason):
+        article = self.check_revision(article_id, revision)
+        view = self.view(article_id)
+        if token != view["review_token"]:
+            raise Conflict("선별 또는 대조 근거가 바뀌었습니다. 최신 내용을 확인하세요.")
+        if (role not in ROLES or article.status not in OPEN or view["sent"] or view["unresolved"]
+                or view["source_changed"] or not view["review_state"].current):
+            raise DeskError("검수 중인 최신 원문과 대조 기록이 필요합니다.")
+        if not reason.strip() or len(reason) > 1000:
+            raise DeskError("판단 근거와 사유를 1,000자 이내로 적어 주세요.")
+        return article, view["review_state"], view["item"]
+
+    def select(self, article_id, revision, role, token, reason, form):
+        with self.ws.lock:
+            article, state, item = self._decision_context(article_id, revision, role, token, reason)
+            if form.get("action") not in ("evaluate", "exclude"):
+                raise DeskError("선별 방법을 선택하세요.")
+            try:
+                facts = replace(parse_selection(form), source_type=item.source_type)
+            except (ValueError, KeyError):
+                raise DeskError("선별 값을 확인하세요. 매체 수와 순위는 양의 정수로 적어 주세요.") from None
+            evaluated = self.pipeline.candidate(item, facts)
+            result = {"decision": evaluated.decision, "reason": evaluated.reason, "values": asdict(facts)}
+            if form["action"] == "exclude":
+                result.update(decision="excluded", reason="편집자 제외")
+            self.reviews.record(article, state, "selection", ROLES[role], reason, {
+                "previous": state.candidate, "result": result, "automatic": evaluated.decision,
+                "basis": evaluated.reason, "source": item.original_url, "title": item.title,
+            })
+
+    def confirm_translation(self, article_id, revision, role, token, index, reason):
+        with self.ws.lock:
+            article, state, item = self._decision_context(article_id, revision, role, token, reason)
+            claims = state.report.get("claims", [])
+            if (type(index) is not int or not 0 <= index < len(claims)
+                    or claims[index].get("translation_index") != index or claims[index].get("confirmed")):
+                raise DeskError("연결된 원문과 번안 확인 경고만 있는 문장을 선택하세요.")
+            claim = claims[index]
+            self.reviews.record(article, state, "translation", ROLES[role], reason, {
+                "index": index, "field": claim["field"], "text": claim["text"],
+                "source": item.original_url, "spans": claim["spans"],
+            })
+
+    def reopen(self, article_id, revision, role):
+        """An approval predating the policy must be withdrawn before correcting evidence."""
+        with self.ws.lock:
+            article = self.check_revision(article_id, revision)
+            view = self.view(article_id)
+            if (article.status != "approved" or role not in ROLES or view["sent"]
+                    or view["unresolved"] or view["source_changed"]):
+                raise DeskError("이 버전을 다시 검수할 수 없습니다.")
+            article = self.ws.review.reopen(article_id, ROLES[role], "근거 재검수")
+            if view["metadata"]:
+                self.ws.set_metadata(article_id, article.revision, view["metadata"],
+                                     actor=ROLES[role], role=role)
+            self.recheck(article_id, article.revision, role,
+                         prior=view["report"] if view["review_state"].current else None)
+
+    def approve(self, article_id: str, revision: int, role: str, token: str | None = None):
         with self.ws.lock:
             self.check_revision(article_id, revision)
             if role != "approver":
                 raise DeskError("승인은 승인자만 할 수 있습니다.")
-            problems = self.view(article_id)["problems"]
+            view = self.view(article_id)
+            if token is not None and token != view["review_token"]:
+                raise Conflict("선별 또는 대조 근거가 바뀌었습니다. 최신 내용을 확인하세요.")
+            problems = view["problems"]
             if problems:
                 raise DeskError("아직 승인할 수 없습니다. " + problems[0])
             self._decide(article_id, revision, role, "approve")

@@ -1,0 +1,155 @@
+"""Revision-bound editorial decisions. Machine results are never overwritten by a confirmation."""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import asdict, dataclass, replace
+import hashlib
+import json
+from secrets import token_hex
+
+from van_article_publishing_system.editorial.review_query import Evidence, utc_now
+from van_article_publishing_system.generation.adapter import document_from_item
+from van_article_publishing_system.processing.candidates import NewsEvidence
+from van_article_publishing_system.verification.models import FIELDS, Span
+
+
+def digest(*values) -> str:
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def source_key(item) -> str:
+    # Poll timestamps can change without altering the material under review.
+    return digest(item.source_id, item.source_type, item.original_url, item.source_name,
+                  item.published_at, item.author, item.title, item.body_text, item.full_text_collected)
+
+
+def selection_key(pipeline, item) -> str:
+    return digest(source_key(item), asdict(pipeline.selection_facts(item)),
+                  [asdict(rule) for rule in pipeline.rules])
+
+
+def checked_report(item, checked, fields) -> dict:
+    return {**checked.report, "check_id": token_hex(16), "source_key": source_key(item),
+            "evidence_key": digest(asdict(checked.evidence), fields, checked.report)}
+
+
+@dataclass
+class ReviewState:
+    evidence: Evidence
+    candidate: dict
+    report: dict
+    history: list[dict]
+    token: str
+    scope: str
+    current: bool
+
+    @property
+    def eligible(self):
+        return self.current and self.candidate["decision"] == "candidate"
+
+
+class ReviewLog:
+    def __init__(self, workspace):
+        self.ws = workspace
+        with closing(self.ws.connect()) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS review_decisions (
+                    id INTEGER PRIMARY KEY, article_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                    scope TEXT NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL,
+                    decided_at TEXT NOT NULL, reason TEXT NOT NULL, data TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS review_decisions_by_article
+                    ON review_decisions(article_id, id);
+            """)
+
+    def history(self, article_id):
+        with closing(self.ws.connect()) as db:
+            rows = db.execute("SELECT * FROM review_decisions WHERE article_id=? ORDER BY id",
+                              (article_id,)).fetchall()
+        return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+    def record(self, article, state, action, actor, reason, data):
+        with closing(self.ws.connect()) as db, db:
+            db.execute("""INSERT INTO review_decisions
+                (article_id, revision, scope, action, actor, decided_at, reason, data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (article.id, article.revision, state.scope, action, actor, utc_now(),
+                        reason.strip(), json.dumps(data)))
+
+    def state(self, article, evidence, item, notes, report, pipeline, pending) -> ReviewState:
+        history = self.history(article.id)
+        key = selection_key(pipeline, item) if item and hasattr(pipeline, "selection_facts") else None
+        fields = {f: getattr(article, f) for f in FIELDS}
+        raw = {k: v for k, v in report.items() if k not in ("source_key", "check_id", "evidence_key")}
+        evidence_key = digest(asdict(evidence), fields, raw)
+        scope = digest(article.id, article.revision, key, report.get("check_id"), evidence_key)
+        token = digest(scope, pending, history[-1]["id"] if history else None)
+        current = bool(key and not pending and item.full_text_collected and report.get("check_id")
+                       and report.get("source_key") == source_key(item)
+                       and report.get("evidence_key") == evidence_key)
+        initial = notes.get("candidate", {})
+        selection = next((h for h in reversed(history) if h["action"] == "selection"), None)
+        candidate = {"decision": "needs_review", "reason": "원문과 선별 근거를 다시 확인하세요.",
+                     "values": initial.get("values", {})}
+        if key and not pending:
+            if selection and selection["scope"] == scope:
+                candidate = selection["data"]["result"]
+            elif not selection and key == notes.get("selection_key"):
+                result = pipeline.candidate(item, pipeline.selection_facts(item))
+                candidate = {"decision": result.decision, "reason": result.reason,
+                             "values": asdict(pipeline.selection_facts(item))}
+
+        if current and item.source_type == "foreign_media":
+            # A selection change also starts a new round of translation checks.
+            confirmed = {h["data"]["index"] for h in history if h["action"] == "translation"
+                         and h["scope"] == scope and (not selection or h["id"] > selection["id"])}
+            evidence = apply_translations(item, report, evidence, confirmed)
+        return ReviewState(evidence, candidate, report, history, token, scope, current)
+
+
+def apply_translations(item, report, evidence, confirmed):
+    """Only a complete, linked claim with exactly one cross-language warning is eligible."""
+    document = document_from_item(item)
+    claims = report.get("claims", [])
+    cards = list(evidence.facts)
+    offset = len(report.get("general", []))
+    if len(cards) != offset + len(claims):
+        return evidence
+    for i, claim in enumerate(claims):
+        card = cards[offset + i]
+        problems = claim["problems"]
+        if not (card.status == claim["status"] == "needs_review" and card.claim == claim["text"]
+                and card.source_url == item.original_url and claim.get("spans")
+                and not claim.get("unknown_sources") and len(problems) == 1
+                and problems[0].get("code") == "cross_language"
+                and problems[0]["severity"] == "needs_review"):
+            continue
+        spans = [Span(**span) for span in claim["spans"]]
+        if not all(s.valid_for(document) and s.text.strip() for s in spans):
+            continue
+        if [s.text for s in spans] != claim["sources"]:
+            continue
+        claim["translation_index"] = i
+        if i in confirmed:
+            cards[offset + i] = replace(card, status="normal")
+            claim["confirmed"] = True
+    return replace(evidence, facts=tuple(cards))
+
+
+def parse_selection(form) -> NewsEvidence:
+    """Source type is assigned from the stored item, never a form input."""
+    def flag(name):
+        return {"yes": True, "no": False, "": None}[form.get(name, "")]
+
+    def count(name):
+        raw = form.get(name, "").strip()
+        if not raw:
+            return None
+        if not raw.isdecimal() or len(raw) > 9 or int(raw) < 1:
+            raise ValueError(name)
+        return int(raw)
+
+    return NewsEvidence(mentions_korea=flag("mentions_korea"),
+                        simultaneous_media_count=count("simultaneous_media_count"),
+                        is_core_media=flag("is_core_media"), daily_view_rank=count("daily_view_rank"),
+                        is_advertising=flag("is_advertising"))

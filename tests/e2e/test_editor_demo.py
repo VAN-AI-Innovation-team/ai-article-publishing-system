@@ -106,12 +106,22 @@ def collect_again(desk):
 
 def fields(server, article_id, **changes):
     a = server.desk.ws.review.get(article_id)
-    return {"id": a.id, "revision": a.revision, "title": a.title, "lead": a.lead, "body": a.body,
+    return {"id": a.id, "revision": a.revision, "review_token": server.desk.view(article_id)["review_token"],
+            "title": a.title, "lead": a.lead, "body": a.body,
             "summary": a.summary, "category": "사회", "tags": "생활", **changes}
+
+
+def select_article(server, web, article_id, **changes):
+    v = server.desk.view(article_id)
+    data = {"id": article_id, "revision": v["article"].revision, "review_token": v["review_token"],
+            "action": "evaluate", "mentions_korea": "yes", "simultaneous_media_count": "1",
+            "is_core_media": "no", "is_advertising": "no", "reason": "원문에서 국내 사업 확인"}
+    return web.post("/selection", **{**data, **changes})
 
 
 def approve(server, web, article_id):
     assert web.post("/save", **fields(server, article_id))[0] == 303
+    assert select_article(server, web, article_id)[0] == 303
     web.role("approver")
     assert web.post("/approve", **fields(server, article_id))[0] == 303
 
@@ -153,7 +163,7 @@ def test_altered_figure_and_name_block_until_fixed(server, web):
     status, text = web.post("/approve", **fields(server, key))
     assert status == 422 and "아직 승인할 수 없습니다" in text
     # Even if someone approves through the library, the upload gate still holds.
-    server.desk.ws.decide(key, "x", "approver", 1, "approve")
+    server.desk.ws.review.decide(key, "x", "approver", 1, "approve")
     assert send(server, web, key) == 422 and server.desk.cms.drafts() == []
 
     def repair(only_number=False):
@@ -230,6 +240,8 @@ def test_edit_after_approval_removes_it_and_checks_again(server, web):
     assert web.post("/save", **fields(server, key, body=body))[0] == 303
     assert desk.view(key)["verification_status"] == "normal"
     assert send(server, web, key) == 422  # a new approval is needed
+    assert web.post("/approve", **fields(server, key))[0] == 422
+    assert select_article(server, web, key)[0] == 303
     assert web.post("/approve", **fields(server, key))[0] == 303
     assert send(server, web, key) == 303
 
@@ -321,6 +333,9 @@ def test_restart_in_the_middle_of_everything(tmp_path, site, monkeypatch):
     other = find(desk, "해오름시립도서관 겨울방학부터 밤")
     article = desk.ws.review.get(other)
     desk.save(other, 1, "approver", {n: getattr(article, n) for n in ("title", "lead", "body", "summary")}, "사회", "")
+    desk.select(other, 1, "editor", desk.view(other)["review_token"], "국내 소식 확인",
+                dict(action="evaluate", mentions_korea="yes", simultaneous_media_count="1",
+                     is_core_media="no", is_advertising="no"))
     desk.approve(other, 1, "approver")
 
     def crash(payload, *, idempotency_key):
@@ -616,3 +631,96 @@ def test_hostile_values_everywhere_are_escaped(tmp_path):
         assert_safe(web, texts)
     finally:
         stop(server)
+
+
+def test_review_forms_use_current_evidence_and_never_expose_notes(server, web):
+    desk = server.desk
+    key = find(desk, "Fictional island")
+    translated = fields(server, key, title="가상 섬, 해조류(seaweed) 포장재로 활용",
+                        lead="가상 섬 노베일(Norvale)이 해조류로 식품 포장재를 만드는 시범 설비를 가동했다고 밝혔다.",
+                        body="이 공장(plant)은 상자를 생산하고 직원을 고용한다.",
+                        summary="해조류(seaweed)로 식품 포장재를 만든다.")
+    assert web.post("/save", **translated)[0] == 303
+    detail = web.get(f"/article?id={key}")
+    assert 'action="/selection"' in detail and detail.count('action="/translation"') == 4
+    assert select_article(server, web, key, reason=" ")[0] == 422
+    assert select_article(server, web, key, is_advertising="yes")[0] == 303
+    assert "기사화·제외 규칙 간 충돌" in web.get(f"/article?id={key}")
+    assert select_article(server, web, key, action="exclude", reason="광고 여부 재확인")[0] == 303
+    assert key in web.get("/?tab=excluded")
+    assert select_article(server, web, key, mentions_korea="no", simultaneous_media_count="2",
+                          reason="가상 지역지 두 곳과 원문 확인")[0] == 303
+    reason = "시범 운영 여부 대조 <검수 메모>"
+    stale = fields(server, key)
+    for index in range(4):
+        page = web.get(f"/article?id={key}")
+        form = re.findall(r'<form method="post" action="/translation">(.*?)</form>', page, re.S)[0]
+        data = dict(re.findall(r'name="(\w+)" value="([^"]*)"', form))
+        assert int(data["index"]) == index
+        assert web.post("/translation", **data, reason=" ")[0] == 422
+        assert web.post("/translation", **data, reason=reason)[0] == 303
+        assert web.post("/translation", **data, reason=reason)[0] == 409
+    assert "편집자 번안 확인" in web.get(f"/article?id={key}")
+    assert "&lt;검수 메모&gt;" in web.get(f"/evidence?id={key}&revision=2")
+    assert send(server, web, key) == 422
+    web.role("approver")
+    assert web.post("/approve", **stale)[0] == 409
+    assert web.post("/approve", **fields(server, key))[0] == 303
+    assert select_article(server, web, key)[0] == 422
+    assert send(server, web, key) == 303
+    assert web.post("/reopen", id=key, revision=2)[0] == 422
+    payload = desk.cms.drafts()[0]["payload"]
+    assert payload["status"] == "draft" and payload["body"] == translated["body"]
+    assert "검수 메모" not in str(payload) and "가상 지역지" not in str(payload)
+
+
+def test_old_approved_draft_needs_new_review_before_sending(tmp_path, site):
+    """Pre-policy desk data had display notes, no span codes or review decisions."""
+    import json
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import asdict
+    from issue11_editorial_review.editorial_review.service import Article
+    from van_article_publishing_system.editorial.persistent_review import SQLiteReviewService
+    from van_article_publishing_system.editorial.workspace import Workspace
+    from van_article_publishing_system.publishing.metadata import Metadata
+    from van_article_publishing_system.verification.models import FIELDS
+
+    path = tmp_path / "news-demo.sqlite"
+    ws = Workspace(SQLiteReviewService(path), path)
+    pipeline = build_pipeline(tmp_path)
+    item = next(i for i in pipeline.collect().items if i.title.startswith(LIBRARY))
+    draft = pipeline.process(item)
+    key = item.item_id
+    ws.submit(Article(key, *(draft.fields[f] for f in FIELDS)), evidence=draft.checked.evidence)
+    ws.set_metadata(key, 1, Metadata("사회"), actor="e", role="editor")
+    ws.decide(key, "old chief", "approver", 1, "approve")
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE source_items (article_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+            CREATE TABLE desk_notes (article_id TEXT, revision INTEGER, data TEXT,
+                                     PRIMARY KEY(article_id, revision));
+        """)
+        db.execute("INSERT INTO source_items VALUES (?, ?)", (key, json.dumps(asdict(item))))
+        db.execute("INSERT INTO desk_notes VALUES (?, 0, ?)",
+                   (key, json.dumps({"candidate": {"decision": "candidate", "reason": "old"}})))
+    desk = open_desk(tmp_path)
+    assert not desk.view(key)["can_send"]
+    server = serve(desk)
+    try:
+        web = Browser(server)
+        web.role("approver")
+        assert send(server, web, key) == 422
+        assert "승인 취소 후 근거 재검수" in web.get(f"/article?id={key}")
+        assert web.post("/reopen", id=key, revision=1)[0] == 303
+        assert desk.ws.review.get(key).revision == 2
+        assert select_article(server, web, key)[0] == 303
+        assert send(server, web, key) == 422
+        assert web.post("/approve", **fields(server, key, tags=""))[0] == 303
+        assert send(server, web, key) == 303
+    finally:
+        stop(server)
+    restored = open_desk(tmp_path)
+    assert len(restored.cms.drafts()) == 1
+    assert restored.ws.review.history(key)[0].actor == "old chief"
+    assert restored.view(key)["state"] == "sent"
