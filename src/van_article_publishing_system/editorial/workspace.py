@@ -12,7 +12,7 @@ from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from threading import RLock
-from typing import Protocol
+from typing import Callable, Protocol
 
 from van_article_publishing_system.editorial.review_query import (
     EditorialError, Evidence, FactCard, Source, utc_now,
@@ -40,10 +40,12 @@ class ReviewService(Protocol):
 
 
 class Workspace:
-    def __init__(self, review: ReviewService, db_path: str | Path):
+    def __init__(self, review: ReviewService, db_path: str | Path, *,
+                 review_policy: Callable | None = None):
         if str(db_path) == ":memory:":
             raise EditorialError("Use a local database file")
         self.review = review
+        self.review_policy = review_policy
         self.db_path = str(db_path)
         self.audit = OperationsStore(db_path)
         self.lock = RLock()
@@ -69,6 +71,10 @@ class Workspace:
                 ON verification_history(article_id, revision, id);
             """)
             self._import_older_checks(db)
+            # Reopening a desk database via the standalone API must not skip its checks.
+            self.requires_policy = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_notes'"
+            ).fetchone() is not None
 
     @staticmethod
     def _import_older_checks(db):
@@ -193,11 +199,27 @@ class Workspace:
             articles = (self.review.get(article_id) for article_id in self.ids())
             return tuple(a for a in articles if a.status in OPEN)
 
+    def reviewed_evidence(self, article) -> Evidence:
+        """Apply the same decision policy to approval and the last step before transport."""
+        evidence = self.evidence(article.id, article.revision)
+        if self.review_policy:
+            state = self.review_policy(article, evidence)
+            if not state.eligible or state.evidence.status != "normal":
+                raise EditorialError("Unresolved selection or verification")
+            return state.evidence
+        if self.requires_policy:
+            raise EditorialError("Open this database through the editor desk")
+        return evidence
+
     def detail(self, article_id: str) -> dict:
         with self.lock:
             article = self.review.get(article_id)
             evidence = self.evidence(article_id, article.revision)
+            state = self.review_policy(article, evidence) if self.review_policy else None
+            if state:
+                evidence = state.evidence
             return {
+                "review_state": state,
                 "article": article, "sources": evidence.sources,
                 "facts": evidence.facts, "verification_status": evidence.status,
                 "fact_statuses": tuple(f.effective_status for f in evidence.facts),
@@ -215,6 +237,8 @@ class Workspace:
 
     def decide(self, article_id, actor, role, expected_revision, decision, reason=None):
         with self.lock:
+            if decision == "approve":
+                self.reviewed_evidence(self.review.get(article_id))
             article = self.review.decide(article_id, actor, role, expected_revision, decision, reason)
             self.audit.record(article_id, "approved" if decision == "approve" else "rejected",
                               actor_id=actor, evidence_ref=f"revision:{article.revision}")

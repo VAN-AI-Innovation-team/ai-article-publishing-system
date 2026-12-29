@@ -12,6 +12,7 @@ from van_article_publishing_system.web.pipeline import is_fictional
 KST = timezone(timedelta(hours=9), "KST")
 
 STATES = {  # state -> (label, colour class)
+    "excluded": ("선별 제외", "off"),
     "waiting": ("검수 대기", "wait"), "approved": ("승인됨", "ok"), "rejected": ("반려됨", "off"),
     "sent": ("모의 CMS에 보냄", "ok"), "send_failed": ("전달 확인 필요", "bad"),
 }
@@ -39,6 +40,9 @@ ERRORS = {
     "verification": "원문 대조를 끝내지 못했습니다.", "unexpected": "예상하지 못한 오류입니다.",
 }
 NOTICES = {
+    "selected": "선별 결과를 기록했습니다. 현재 판정과 남은 확인 사항을 살펴보세요.",
+    "translated": "이 문장의 번안 확인을 기록했습니다. 최종 승인은 별도입니다.",
+    "reopened": "승인을 취소하고 새 버전의 검수를 시작했습니다.",
     "saved": "저장하고 원문과 다시 대조했습니다.", "checked": "원문과 다시 대조했습니다.",
     "approved": "승인했습니다. 이제 모의 CMS로 보낼 수 있습니다.", "rejected": "반려했습니다.",
     "sent": "모의 CMS에 초안으로 보냈습니다. 실제 사이트에는 올라가지 않았습니다.",
@@ -60,7 +64,7 @@ RELATED = {"same": "같은 사안일 수 있음", "earlier": "이 기사보다 �
 RULE_FACTS = {"is_advertising": "광고 여부", "is_core_media": "핵심 매체 여부", "mentions_korea": "한국 관련 여부",
               "simultaneous_media_count": "동시 보도 매체 수", "daily_view_rank": "당일 조회수 순위",
               "source_type": "출처 유형", "필수 메타데이터 누락": "아직 모르는 정보"}
-DECISIONS = {"candidate": "기사 후보", "needs_review": "추가 확인 필요"}
+DECISIONS = {"excluded": "선별 제외", "candidate": "기사 후보", "needs_review": "추가 확인 필요"}
 FIELD_NAMES = {"title": "제목", "lead": "리드", "body": "본문", "summary": "요약"}
 MODES = {"ok": "정상으로 받기", "authentication": "인증 오류 내기", "no_response": "받고 나서 응답 끊기"}
 
@@ -140,7 +144,7 @@ class Page:
 # --- list ---
 
 TABS = (("waiting", "검수 대기"), ("approved", "승인됨"), ("send_failed", "전달 확인 필요"),
-        ("sent", "보냄"), ("rejected", "반려됨"), ("all", "전체"))
+        ("sent", "보냄"), ("rejected", "반려됨"), ("excluded", "선별 제외"), ("all", "전체"))
 
 
 def _last_intake(last: dict | None) -> str:
@@ -192,7 +196,7 @@ def _problems(items: list[dict]) -> str:
     return f'<ul class="why">{out}</ul>' if out else ""
 
 
-def _checks(v: dict) -> str:
+def _checks(v: dict, page: Page | None = None) -> str:
     """Problems first, each beside its source sentence; clean sentences are folded."""
     report = v["report"]
     if not v["facts"]:
@@ -204,9 +208,19 @@ def _checks(v: dict) -> str:
 
     def row(c):
         source = " / ".join(c["sources"])
-        return f"""<li class="{FACTS[c["status"]][1]}"><div><strong>{e(c["text"])}</strong>{chip(FACTS[c["status"]])}</div>
+        control = ""
+        label = FACTS[c["status"]]
+        if c.get("confirmed"):
+            label = ("편집자 번안 확인", "ok")
+        elif page and "translation_index" in c and v["article"].status in OPEN:
+            a = v["article"]
+            control = f"""<form method="post" action="/translation">
+{page.hidden(id=a.id, revision=a.revision, review_token=v["review_token"], index=c["translation_index"])}
+<label>원문과 대조한 내용과 판단 사유<textarea name="reason" rows="2" maxlength="1000" required></textarea></label>
+<button class="plain">이 문장 번안 확인</button></form>"""
+        return f"""<li class="{label[1]}"><div><strong>{e(c["text"])}</strong>{chip(label)}</div>
 <p class="where">{FIELD_NAMES[c["field"]]}</p>{_problems(c["problems"])}
-<p class="cite">대조한 원문: {e(source) or "해당하는 문장을 찾지 못했습니다."}</p></li>"""
+<p class="cite">대조한 원문: {e(source) or "해당하는 문장을 찾지 못했습니다."}</p>{control}</li>"""
     order = {"error": 0, "needs_review": 1}
     bad = sorted((c for c in report["claims"] if c["status"] != "normal"), key=lambda c: order[c["status"]])
     good = [c for c in report["claims"] if c["status"] == "normal"]
@@ -302,7 +316,7 @@ def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
     suggested = v["notes"].get("category", {})
     hint = (f'자동 분류 제안: {e(suggested["label"])}. ' if suggested.get("label")
             else f'자동 분류 제안 없음({e(suggested["reason"])}). ' if suggested.get("reason") else "")
-    return f"""<form id="draft" method="post" action="/save">{page.hidden(id=article.id, revision=article.revision)}
+    return f"""<form id="draft" method="post" action="/save">{page.hidden(id=article.id, revision=article.revision, review_token=v["review_token"])}
 <label for="title">제목</label><input id="title" name="title" value="{e(values["title"])}" required>
 <label for="lead">리드</label><textarea id="lead" name="lead" rows="3" required>
 {e(values["lead"])}</textarea>
@@ -334,8 +348,11 @@ def _decision(page: Page, v: dict, editing: bool, reason: str) -> str:
         why = next((h.reason for h in reversed(v["history"]) if h.action == "reject"), "")
         return f'<p>반려된 기사입니다. 초안을 고치면 다시 검수할 수 있습니다.</p><blockquote>{e(why)}</blockquote>'
     if article.status == "approved" and not editing:
+        reopen = f'<form method="post" action="/reopen">{ids}<button class="plain">승인 취소 후 근거 재검수</button></form>'
+        if v["problems"]:
+            return '<p class="stop">전송 전 재검수가 필요합니다.</p>' + reopen
         return f"""<p>승인이 끝났습니다. 모의 CMS에는 초안 상태로만 들어갑니다.</p>{lock}
-<form method="post" action="/send">{ids}<button{off}>모의 CMS에 초안으로 보내기</button></form>"""
+<form method="post" action="/send">{ids}<button{off}>모의 CMS에 초안으로 보내기</button></form>{reopen}"""
     if article.status == "approved":
         return "<p>수정하는 중입니다. 저장하면 승인이 풀리고 새 버전을 다시 검수합니다.</p>"
     blocked = bool(v["problems"])
@@ -345,6 +362,58 @@ def _decision(page: Page, v: dict, editing: bool, reason: str) -> str:
     return f"""{listed}{lock}<p class="actions"><button form="draft" formaction="/approve"{" disabled" if blocked or not approver else ""}>이 버전 승인</button></p>
 <label for="reason">반려하는 이유</label><textarea id="reason" name="reason" form="draft" rows="2"{off}>
 {e(reason)}</textarea><p class="actions"><button class="danger" form="draft" formaction="/reject"{off}>반려</button></p>"""
+
+
+def _rule_reason(reason):
+    for name, label in RULE_FACTS.items():
+        reason = reason.replace(name, label)
+    return reason
+
+
+def _selection(page: Page, v: dict) -> str:
+    a, review = v["article"], v["review_state"]
+    if a.status not in OPEN or not review.current:
+        return '<p class="hint">현재 검수 중인 버전의 원문 대조를 마친 뒤 선별할 수 있습니다.</p>'
+    values = review.candidate["values"]
+
+    def flag(key):
+        options = "".join(f'<option value="{value}"{" selected" if values.get(key) is choice else ""}>{label}</option>'
+                          for value, choice, label in (("", None, "미확인"), ("yes", True, "예"), ("no", False, "아니요")))
+        return f'<label>{RULE_FACTS[key]}<select name="{key}">{options}</select></label>'
+
+    def count(key):
+        return f'<label>{RULE_FACTS[key]}<input type="number" name="{key}" min="1" max="999999999" value="{e(values.get(key))}"></label>'
+
+    ad = (flag("is_advertising") if v["item"].source_type != "domestic_press_release"
+          else '<p class="hint">국내 보도자료는 광고 여부로 제외하지 않습니다.</p>')
+    return f"""<form method="post" action="/selection">
+{page.hidden(id=a.id, revision=a.revision, review_token=review.token)}
+<p class="hint">원문과 근거를 확인하고 모르는 값은 비워 두세요. 선별을 바꾸면 번안 확인도 다시 해야 합니다.</p>
+<div class="pair">{flag("mentions_korea")}{count("simultaneous_media_count")}</div>
+<div class="pair">{flag("is_core_media")}{count("daily_view_rank")}</div>{ad}
+<label>선별 근거와 판단 사유<textarea name="reason" rows="2" maxlength="1000" required></textarea></label>
+<p class="actions"><button name="action" value="evaluate">선별 다시 판정</button>
+<button name="action" value="exclude" class="danger">기사 후보에서 제외</button></p></form>"""
+
+
+def _review_history(history) -> str:
+    rows = ""
+    for event in reversed(history):
+        data = event["data"]
+        if event["action"] == "selection":
+            result = data["result"]
+            label = DECISIONS[result["decision"]]
+            values = ", ".join(f"{RULE_FACTS[k]} {('예' if v else '아니요') if type(v) is bool else v}"
+                               for k, v in result["values"].items()
+                               if k in RULE_FACTS and k != "source_type" and v is not None)
+            basis = " · ".join(filter(None, (data["title"], values, _rule_reason(data["basis"]))))
+        else:
+            label = f'{FIELD_NAMES[data["field"]]} 번안 확인'
+            basis = data["text"] + " ← " + " / ".join(s["text"] for s in data["spans"])
+        rows += f"""<li><strong>버전 {event["revision"]} · {e(label)}</strong>
+<p class="meta">{e(event["actor"])} {when(event["decided_at"])}</p>
+<p>{e(basis)}</p><p>{e(event["reason"])}</p></li>"""
+    return f'<ol class="facts">{rows}</ol>' if rows else '<p class="hint">아직 기록한 판단이 없습니다.</p>'
 
 
 def _timeline(v: dict) -> str:
@@ -378,12 +447,10 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
     if v["source_changed"]:
         alert += '<p class="flash bad">초안을 만든 뒤 원문이 바뀌었습니다.' + (" 이미 보낸 글이니 CMS 담당자에게 알려 주세요." if v["sent"] else " 새 원문과 다시 대조하기 전에는 보낼 수 없습니다.") + "</p>"
     candidate = notes.get("candidate", {})
-    why = candidate.get("reason", "")
-    for name, label in RULE_FACTS.items():
-        why = why.replace(name, label)
+    why = _rule_reason(candidate.get("reason", ""))
     news = f'<p class="meta">기사 후보 판단: {e(DECISIONS.get(candidate["decision"], "알 수 없음"))} ({e(why)})</p>' if candidate else ""
     sample = "대조 규칙과 이름 사전은 편집팀이 확정하기 전의 예시값입니다. " if notes.get("unconfirmed") else ""
-    recheck = f'<form method="post" action="/recheck">{page.hidden(id=a.id, revision=a.revision)}<button class="plain">다시 대조</button></form>' if a.status in OPEN else ""
+    recheck = f'<form method="post" action="/recheck">{page.hidden(id=a.id, revision=a.revision, review_token=v["review_token"])}<button class="plain">다시 대조</button></form>' if a.status in OPEN else ""
     flag = '<p class="hint">이 버전은 민감 사안으로 표시되어 있습니다.</p>' if flagged else f"""<form method="post" action="/flag">{page.hidden(id=a.id)}<button class="plain">민감 사안으로 표시</button></form>
 <p class="hint">무엇이 민감 사안인지는 편집팀 기준이 아직 없어 사람이 직접 표시합니다.</p>"""
     return f"""<p class="back"><a href="/">← 검수 목록</a></p>
@@ -391,14 +458,15 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
 <p class="jump"><a href="#h-source">원문 ↓</a> <a href="#h-facts">대조 결과 ↓</a> <a href="#decision">결정 ↓</a></p></div>{alert}{kept}
 <div class="cols"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
 <div class="stack"><section class="panel" aria-labelledby="h-source"><h2 id="h-source">원문</h2>{_source(v)}</section>
+<section class="panel" id="selection"><h2>기사 선별</h2>{news}{_selection(page, v)}</section>
 <section class="panel" aria-labelledby="h-facts"><div class="head"><h2 id="h-facts">원문 대조 결과</h2>{recheck}</div>
-<p class="hint">{sample}‘이상 없음’은 원문과 다른 점을 찾지 못했다는 뜻이지 사실이라는 뜻이 아닙니다.</p>{_checks(v)}
+<p class="hint">{sample}‘이상 없음’은 원문과 다른 점을 찾지 못했다는 뜻이지 사실이라는 뜻이 아닙니다.</p><p class="hint">먼저 초안을 저장하세요. 다시 대조하면 이전 검수 결과를 재확인해야 합니다.</p>{_checks(v, page)}
 <h3>버전별 대조 이력</h3>{_check_history(v["checks"])}</section></div></div>
 <div class="cols"><section class="panel" aria-labelledby="h-rel"><h2 id="h-rel">관련 기사 제안</h2>
 <p class="hint">제목 단어가 겹쳐 자동으로 찾은 제안입니다. 같은 사안인지는 사람이 판단하세요.</p>{_related(related)}</section>
 <section class="panel" aria-labelledby="h-cards"><h2 id="h-cards">사실 카드</h2><details><summary>원문에서 뽑은 사실 {len(notes.get("facts", []))}개 보기</summary>{_fact_cards(notes)}</details></section></div>
 <div class="cols"><section class="panel" id="decision" aria-labelledby="h-dec"><h2 id="h-dec">결정</h2>{_decision(page, v, editing, reason)}</section>
-<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2>{_timeline(v)}{flag}</section></div>"""
+<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2><h3>선별과 번안 확인</h3>{_review_history(v["review_state"].history)}{_timeline(v)}{flag}</section></div>"""
 
 
 # --- other screens ---
@@ -413,7 +481,7 @@ def evidence(v: dict) -> str:
 <div class="cols"><section class="panel"><h2>버전 {a.revision} 초안</h2><dl class="read"><dt>제목</dt><dd class="big">{e(a.title)}</dd>
 <dt>리드</dt><dd>{e(a.lead)}</dd><dt>본문</dt><dd>{paragraphs(a.body)}</dd><dt>요약</dt><dd>{e(a.summary)}</dd></dl></section>
 <div class="stack"><section class="panel"><h2>원문</h2>{_source(v)}{changed}</section>
-<section class="panel"><h2>원문 대조 결과</h2>{_checks(v)}<h3>이 버전의 대조 이력</h3>{_check_history(v["checks"])}</section></div></div>"""
+<section class="panel"><h2>원문 대조 결과</h2>{_checks(v)}<h3>이 버전의 대조 이력</h3>{_check_history(v["checks"])}<h3>이 버전의 선별과 번안 확인</h3>{_review_history(v["decisions"])}</section></div></div>"""
 
 
 def _alerts(alerts: tuple[list[dict], int], settings, checked_at: str | None, title_of) -> str:
