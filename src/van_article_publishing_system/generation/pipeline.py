@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+import hashlib
 import json
 import logging
+from urllib.parse import urlsplit
 
 from ..verification.checks import verify_draft
 from ..verification.config import Lexicon, load_lexicon
 from ..verification.expressions import ExpressionRules, check_expressions, load_expressions
-from ..verification.extract import is_korean
+from ..verification.extract import is_korean, unbalanced_quotes
 from ..verification.models import FIELDS, Claim, Draft, Finding, Report, SourceDocument
 from ..verification.names import NameChange, NameDictionary, load_names
 from . import adapter
@@ -32,6 +34,27 @@ class Settings:
     categories: CategoryRules
     styles: StyleGuide
 
+    def review_policy(self) -> dict:
+        """Bind checks to the actual rules, even when a version label is reused."""
+        rules = [asdict(r) | {"pattern": r.pattern.pattern} for r in self.expressions.rules]
+        digest = hashlib.sha256(json.dumps([asdict(e) for e in self.names.entries] + rules,
+                                           sort_keys=True).encode()).hexdigest()
+        return {"fingerprint": digest, **{
+            key: asdict(table.approval) if table.approval else {"mode": "sample"}
+            for key, table in (("names", self.names), ("expressions", self.expressions))}}
+
+    def for_source(self, document: SourceDocument):
+        try:
+            fixture = (urlsplit(document.url).hostname or "").endswith((".test", ".invalid"))
+        except ValueError:
+            fixture = False
+        if fixture:
+            return replace(self, names=replace(self.names, demo=True)), ()
+        if all(t.approval and t.approval.mode == "editorial" for t in (self.names, self.expressions)):
+            return self, ()
+        return (replace(self, names=NameDictionary((), False), expressions=ExpressionRules((), False)),
+                (Finding("review_rules_missing", "error", "예제 밖에서는 승인된 표기 사전과 표현 규칙이 필요합니다."),))
+
     @property
     def unconfirmed(self) -> tuple[str, ...]:
         """Config files still holding sample values, not editorial decisions."""
@@ -40,7 +63,8 @@ class Settings:
 
 
 def load_settings(directory: str | Path = "config/ai_processing", *,
-                  references_path: str | Path | None = None) -> Settings:
+                  references_path: str | Path | None = None,
+                  review_rules: str | Path | None = None) -> Settings:
     base = Path(directory)
     categories = load_categories(base / "categories.yaml")
     styles = load_style_guide(base / "styles.yaml", references_path=references_path)
@@ -49,8 +73,14 @@ def load_settings(directory: str | Path = "config/ai_processing", *,
         f"type:{rule.id}" for rule in categories.types if rule.source_type}
     if keys != styles.category_mix.keys() or not expected <= styles.sections.keys():
         raise ValueError(f"{base}: editorial weights and guide sections must cover classification rules")
-    return Settings(load_lexicon(base / "lexicon.yaml"), load_names(base / "names.yaml"),
-                    load_expressions(base / "expressions.yaml"), categories, styles)
+    directory = Path(review_rules) if review_rules is not None else base
+    names = load_names(directory / "names.yaml")
+    expressions = load_expressions(directory / "expressions.yaml")
+    if (review_rules is not None and not (names.confirmed and expressions.confirmed)
+            or names.confirmed != expressions.confirmed
+            or names.confirmed and names.approval.mode != expressions.approval.mode):
+        raise ValueError("Both local review files must have approval records in the same mode")
+    return Settings(load_lexicon(base / "lexicon.yaml"), names, expressions, categories, styles)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +95,7 @@ class ProcessingResult:
     provider: str
     unconfirmed_config: tuple[str, ...]
     review: dict[str, list[str]] = field(default_factory=dict)
+    review_policy: dict = field(default_factory=dict)
 
     @property
     def status(self) -> str:
@@ -89,7 +120,7 @@ class ProcessingResult:
             "findings": [asdict(f) for f in self.report.findings],
             "name_changes": [{"field": f, **asdict(c)} for f, c in self.name_changes],
             "classification": self.classification.to_dict(), "style": self.style.to_dict(),
-            "review": self.review,
+            "review": self.review, "review_policy": self.review_policy,
             "facts": self.facts.to_dict(),
         }
 
@@ -134,7 +165,7 @@ def _parse_response(raw: str, sheet: FactSheet) -> tuple[Draft, dict[str, list[s
                     or not all(isinstance(s, str) for s in row["sources"])):
                 raise ProviderError(f"{name} 문장의 형식이 다릅니다.")
             ids = tuple(dict.fromkeys(row["sources"]))
-            claims.append(Claim(name, " ".join(row["text"].split()),
+            claims.append(Claim(name, row["text"].strip(),
                                 tuple(spans[i] for i in ids if i in spans),
                                 tuple(i for i in ids if i not in spans)))
     return Draft(tuple(claims)), review
@@ -143,10 +174,13 @@ def _parse_response(raw: str, sheet: FactSheet) -> tuple[Draft, dict[str, list[s
 def process(document: SourceDocument, settings: Settings,
             provider: DraftProvider | None = None) -> ProcessingResult:
     """Never raises for bad source text or bad provider output: it needs review."""
-    sheet = extract_facts(document, settings.lexicon, settings.names)
+    policy = settings.review_policy()
+    settings, unavailable = settings.for_source(document)
+    names = settings.names.for_document(document, settings.lexicon)
+    sheet = extract_facts(document, settings.lexicon, names)
     kind = classify(document, settings.categories)
     style = settings.styles.select(kind.category, kind.article_type)
-    restrictions = kind.restrictions()
+    restrictions = (*kind.restrictions(), *unavailable)
     if provider is None or restrictions:
         provider = ExtractiveProvider()
     draft, changes, extra, review = None, [], list(restrictions), {}
@@ -159,11 +193,14 @@ def process(document: SourceDocument, settings: Settings,
         extra.append(Finding("generation_failed", "needs_review", f"초안을 만들지 못했습니다: {reason}"))
     if draft:
         claims = []
-        for claim in draft.claims:
-            korean = is_korean(claim.text)  # no Korean names inside untranslated text
-            text, changed = settings.names.normalize(claim.text) if korean else (claim.text, ())
+        protected = {c.field for c in draft.claims if unbalanced_quotes(c.text)}
+        for index, claim in enumerate(draft.claims):
+            sources = [s.text for s in claim.spans if s.valid_for(document)]
+            text, changed = claim.text, ()
+            if claim.field not in protected and is_korean(text) and sources and not claim.unknown_sources:
+                text, changed = names.normalize(text, sources)
             claims.append(replace(claim, text=text))
-            changes += [(claim.field, c) for c in changed]
+            changes += [(claim.field, replace(c, claim=index)) for c in changed]
         draft = Draft(tuple(claims))
         extra += check_expressions(draft, settings.expressions)
         extra += check_style(draft, style)
@@ -172,4 +209,4 @@ def process(document: SourceDocument, settings: Settings,
         f for f in checked.findings if f.code != "missing_field")
     return ProcessingResult(document, sheet, kind, style, draft, tuple(changes),
                             Report((*extra, *findings), checked.checked_claims),
-                            provider.name, settings.unconfirmed, review)
+                            provider.name, settings.unconfirmed, review, policy)

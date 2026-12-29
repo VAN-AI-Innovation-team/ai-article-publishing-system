@@ -41,6 +41,7 @@ ERRORS = {
     "verification": "원문 대조를 끝내지 못했습니다.", "unexpected": "예상하지 못한 오류입니다.",
 }
 NOTICES = {
+    "warning": "이 경고의 원문과 예외 사유를 기록했습니다. 남은 검수 항목을 확인하세요.",
     "converted": "병기를 변경하고 새 버전을 대조했습니다. 선별과 번안 확인 후 승인하세요.",
     "selected": "선별 결과를 기록했습니다. 현재 판정과 남은 확인 사항을 살펴보세요.",
     "translated": "이 문장의 번안 확인을 기록했습니다. 최종 승인은 별도입니다.",
@@ -189,12 +190,50 @@ def listing(page: Page, views: list[dict], tab: str, last: dict | None) -> str:
 
 # --- article ---
 
-def _problems(items: list[dict]) -> str:
+def _policy(policy) -> str:
+    lines = []
+    for key, label in (("names", "표기 사전"), ("expressions", "표현 규칙")):
+        record = policy[key]
+        if record["mode"] == "sample":
+            lines.append(f"{label} · 미승인 예제")
+        else:
+            mode = "합성 시험" if record["mode"] == "synthetic" else "로컬 승인"
+            lines.append(f'{label} · {mode} · {e(record["version"])} · 출처 {e(record["source"])}'
+                         f' · 승인 {e(record["approved_by"])} {when(record["approved_at"])}')
+    return '<p class="hint">' + "<br>".join(lines) + "</p>"
+
+
+def _name_changes(changes):
+    rows = ""
+    for c in changes:
+        source = " / ".join(s["text"] for s in c["spans"])
+        rows += (f'<li>{FIELD_NAMES[c["field"]]} · {e(c["before"])} → {e(c["after"])}'
+                 f' · {e(c["entry_id"])}<p class="cite">{e(source)}</p></li>')
+    return f'<details><summary>표기 변경 전후 {len(changes)}건</summary><ul>{rows}</ul></details>' if rows else ""
+
+
+def _problems(items: list[dict], page=None, view=None) -> str:
     out = ""
     for p in items:
-        found = f'<p class="cite">원문에서 비슷한 부분: {e(p["evidence"])}</p>' if p["evidence"] else ""
+        prefix = "대조한 원문" if p.get("review_index") else "원문에서 비슷한 부분"
+        found = f'<p class="cite">{prefix}: {e(p["evidence"])}</p>' if p["evidence"] else ""
         hint = f'<p>제안: {e(p["suggestion"])}</p>' if p["suggestion"] else ""
-        out += f'<li class="{FACTS[p["severity"]][1]}">{e(p["message"])}{found}{hint}</li>'
+        label = e(p["message"])
+        if p.get("draft") and p.get("start") is not None:
+            label += f' · {e(p["draft"])} ({p["start"] + 1}번째 글자)'
+        action = ""
+        if p.get("resolved"):
+            action = '<p class="ok">원문 대조 후 예외 확인</p>'
+        elif page and "review_index" in p and view["article"].status in OPEN:
+            index, problem = p["review_index"]
+            a = view["article"]
+            action = f"""<form method="post" action="/warning">
+{page.hidden(id=a.id, revision=a.revision, review_token=view["review_token"], index=index, problem=problem)}
+<label>위 원문에 비춰 이 표기·표현을 유지할 사유<textarea name="reason" rows="2" maxlength="1000" required></textarea></label>
+<button class="plain">이 경고만 예외 확인</button></form>"""
+        elif p["severity"] == "error":
+            label += " · 승인 및 전송 차단"
+        out += f'<li class="{FACTS[p["severity"]][1]}">{label}{found}{hint}{action}</li>'
     return f'<ul class="why">{out}</ul>' if out else ""
 
 
@@ -214,6 +253,8 @@ def _checks(v: dict, page: Page | None = None) -> str:
         label = FACTS[c["status"]]
         if c.get("confirmed"):
             label = ("편집자 번안 확인", "ok")
+        elif c.get("resolved"):
+            label = ("표기·표현 확인", "ok")
         elif page and "translation_index" in c and v["article"].status in OPEN:
             a = v["article"]
             control = f"""<form method="post" action="/translation">
@@ -221,14 +262,19 @@ def _checks(v: dict, page: Page | None = None) -> str:
 <label>원문과 대조한 내용과 판단 사유<textarea name="reason" rows="2" maxlength="1000" required></textarea></label>
 <button class="plain">이 문장 번안 확인</button></form>"""
         return f"""<li class="{label[1]}"><div><strong>{e(c["text"])}</strong>{chip(label)}</div>
-<p class="where">{FIELD_NAMES[c["field"]]}</p>{_problems(c["problems"])}
+<p class="where">{FIELD_NAMES[c["field"]]}</p>{_problems(c["problems"], page, v)}
 <p class="cite">대조한 원문: {e(source) or "해당하는 문장을 찾지 못했습니다."}</p>{control}</li>"""
     order = {"error": 0, "needs_review": 1}
     bad = sorted((c for c in report["claims"] if c["status"] != "normal"), key=lambda c: order[c["status"]])
     good = [c for c in report["claims"] if c["status"] == "normal"]
     reworded = [c for c in good if not c["copied"]]
     good = [c for c in good if c["copied"]]
-    out = _problems(report["general"])
+    out = _policy(report["review_policy"]) if report.get("review_policy") else ""
+    if not page:
+        out += _name_changes(report.get("name_changes", []))
+    for p in report.get("protected_names", []):
+        out += f'<p>{FIELD_NAMES[p["field"]]} · {e(p["message"])} · {e(p["draft"])}</p>'
+    out += _problems(report["general"])
     if bad:
         out += '<ul class="facts">' + "".join(map(row, bad)) + "</ul>"
     if reworded:
@@ -327,6 +373,8 @@ def _guidance(v: dict) -> str:
         result += f"""<details><summary>최초 초안 작성 기준 · {e(initial["category_label"] or "미분류")} · {e(initial["type_label"] or "미정")}</summary>
 <p>생성기 {e(generated["provider"])} · 참고 자료 {e(refs or "승인 자료 없음")}</p><ul class="problems">{rules}</ul></details>
 <h3>최초 초안 검수 메모</h3><p class="hint">공개 본문에서 제외됩니다. 핵심 주장 근거는 원문 대조 결과에서 문장별로 확인하세요.</p>"""
+        if generated.get("name_changes"):
+            result += _policy(generated["review_policy"]) + _name_changes(generated["name_changes"])
         for key, label in (("unverified", "미확인 사항"), ("notation_exceptions", "표기 예외")):
             values = generated["review"].get(key, [])
             result += f'<p>{label} · {e(" / ".join(values) or "기록 없음")}</p>'
@@ -509,6 +557,10 @@ def _review_history(history) -> str:
                                for k, v in result["values"].items()
                                if k in RULE_FACTS and k != "source_type" and v is not None)
             basis = " · ".join(filter(None, (data["title"], values, _rule_reason(data["basis"]))))
+        elif event["action"] == "warning":
+            p = data["problem"]
+            label = f'{FIELD_NAMES[data["field"]]} 표기·표현 예외 · {p["draft"]} · {p["code"]}'
+            basis = data["text"] + " ← " + " / ".join(s["text"] for s in data["spans"])
         elif event["action"] == "remove_conversion":
             label = "본문 병기 취소"
             basis = f'버전 {data["previous_revision"]} · {data["source"]["text"]}'
@@ -517,7 +569,7 @@ def _review_history(history) -> str:
             basis = data["text"] + " ← " + " / ".join(s["text"] for s in data["spans"])
         rows += f"""<li><strong>버전 {event["revision"]} · {e(label)}</strong>
 <p class="meta">{e(event["actor"])} {when(event["decided_at"])}</p>
-<p>{e(basis)}</p><p>{e(event["reason"])}</p></li>"""
+<p>{e(basis)}</p><p>{e(event["reason"])}</p>{_policy(data["policy"]) if "policy" in data else ""}</li>"""
     return f'<ol class="facts">{rows}</ol>' if rows else '<p class="hint">아직 기록한 판단이 없습니다.</p>'
 
 
@@ -554,7 +606,7 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
     candidate = notes.get("candidate", {})
     why = _rule_reason(candidate.get("reason", ""))
     news = f'<p class="meta">기사 후보 판단: {e(DECISIONS.get(candidate["decision"], "알 수 없음"))} ({e(why)})</p>' if candidate else ""
-    sample = "대조 규칙과 이름 사전은 편집팀이 확정하기 전의 예시값입니다. " if notes.get("unconfirmed") else ""
+    sample = "일부 설정은 편집팀이 확정하기 전의 예시값입니다. " if notes.get("unconfirmed") else ""
     recheck = f'<form method="post" action="/recheck">{page.hidden(id=a.id, revision=a.revision, review_token=v["review_token"])}<button class="plain">다시 대조</button></form>' if a.status in OPEN else ""
     flag = '<p class="hint">이 버전은 민감 사안으로 표시되어 있습니다.</p>' if flagged else f"""<form method="post" action="/flag">{page.hidden(id=a.id)}<button class="plain">민감 사안으로 표시</button></form>
 <p class="hint">무엇이 민감 사안인지는 편집팀 기준이 아직 없어 사람이 직접 표시합니다.</p>"""
@@ -573,7 +625,7 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
 <p class="hint">제목 단어가 겹쳐 자동으로 찾은 제안입니다. 같은 사안인지는 사람이 판단하세요.</p>{_related(related)}</section>
 <section class="panel" aria-labelledby="h-cards"><h2 id="h-cards">사실 카드</h2><details><summary>원문에서 뽑은 사실 {len(notes.get("facts", []))}개 보기</summary>{_fact_cards(notes)}</details></section></div>
 <div class="cols"><section class="panel" id="decision" aria-labelledby="h-dec"><h2 id="h-dec">결정</h2>{_decision(page, v, editing, reason)}</section>
-<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2><h3>선별과 번안 확인 · 병기 취소</h3>{_review_history(v["review_state"].history)}{_timeline(v)}{flag}</section></div>"""
+<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2><h3>선별·번안·표기·표현 확인과 병기 취소</h3>{_review_history(v["review_state"].history)}{_timeline(v)}{flag}</section></div>"""
 
 
 # --- other screens ---
@@ -588,7 +640,7 @@ def evidence(v: dict) -> str:
 <div class="cols"><section class="panel"><h2>버전 {a.revision} 초안</h2><dl class="read"><dt>제목</dt><dd class="big">{e(a.title)}</dd>
 <dt>리드</dt><dd>{e(a.lead)}</dd><dt>본문</dt><dd>{paragraphs(a.body)}</dd><dt>요약</dt><dd>{e(a.summary)}</dd></dl></section>
 <div class="stack"><section class="panel"><h2>원문</h2>{_source(v)}{changed}{_conversion_records(v["report"])}</section>
-<section class="panel"><h2>원문 대조 결과</h2>{_checks(v)}<h3>이 버전의 대조 이력</h3>{_check_history(v["checks"])}<h3>이 버전의 선별과 번안 확인</h3>{_review_history(v["decisions"])}</section></div></div>"""
+<section class="panel"><h2>원문 대조 결과</h2>{_checks(v)}<h3>이 버전의 대조 이력</h3>{_check_history(v["checks"])}<h3>이 버전의 선별·번안·표기·표현 확인</h3>{_review_history(v["decisions"])}</section></div></div>"""
 
 
 def _alerts(alerts: tuple[list[dict], int], settings, checked_at: str | None, title_of) -> str:

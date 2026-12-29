@@ -16,6 +16,7 @@ def main(argv=None) -> int:
     parser.add_argument("--data", type=Path, default=Path(".demo-data"), help="데모 기록을 둘 폴더")
     parser.add_argument("--reset", action="store_true", help="데모 기록을 지우고 처음부터 시작")
     parser.add_argument("--no-open", action="store_true", help="브라우저를 자동으로 열지 않음")
+    parser.add_argument("--review-rules", type=Path, help="승인된 로컬 names.yaml 및 expressions.yaml 폴더")
     args = parser.parse_args(argv)
     try:
         from van_article_publishing_system.operations.alerts import (
@@ -44,7 +45,12 @@ def main(argv=None) -> int:
         except PermissionError:
             print("데모가 이미 켜져 있습니다. 먼저 끄고 다시 해 주세요.")
             return 1
-    desk = desk_module.EditorDesk(database, build_pipeline(args.data), alerts)
+    try:
+        pipeline = build_pipeline(args.data, review_rules=args.review_rules)
+    except (ValueError, OSError) as exc:
+        print(f"검수 설정을 확인하세요. {exc}")
+        return 1
+    desk = desk_module.EditorDesk(database, pipeline, alerts)
     result = desk.run_intake()
     server = None
     for port in ([args.port] if args.port == 0 else range(args.port, args.port + 10)):

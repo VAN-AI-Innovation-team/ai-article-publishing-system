@@ -229,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
             desk.cms.mode = form["mode"]
             self._redirect("/cms", "mode")
         elif path in ("/save", "/approve", "/reject", "/send", "/recheck", "/flag", "/reconcile",
-                      "/selection", "/translation", "/reopen", "/conversion"):
+                      "/selection", "/translation", "/warning", "/reopen", "/conversion"):
             self._change(path, form)
         else:
             raise Refused(404, "없는 기능입니다.")
@@ -256,6 +256,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/selection":
                 desk.select(article_id, revision, self.role, token, reason, form)
                 code = "selected"
+            elif path == "/warning":
+                index, problem = form.get("index", ""), form.get("problem", "")
+                if not all(n.isdecimal() and len(n) <= 6 for n in (index, problem)):
+                    raise DeskError("확인할 문장과 경고를 선택하세요.")
+                desk.confirm_warning(article_id, revision, self.role, token, int(index), int(problem), reason)
+                code = "warning"
             elif path == "/translation":
                 index = form.get("index", "")
                 if not index.isdecimal() or len(index) > 5:
