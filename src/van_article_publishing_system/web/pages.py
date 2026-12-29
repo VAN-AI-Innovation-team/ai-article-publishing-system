@@ -9,6 +9,7 @@ from van_article_publishing_system.editorial.review_query import web_url
 from van_article_publishing_system.verification.conversions import PURPOSES, ROUNDINGS
 from van_article_publishing_system.web.desk import IMAGE_FIELDS, OPEN, ROLES
 from van_article_publishing_system.web.pipeline import is_fictional
+from van_article_publishing_system.web.reviews import NOTE_LABELS
 
 KST = timezone(timedelta(hours=9), "KST")
 
@@ -41,6 +42,7 @@ ERRORS = {
     "verification": "원문 대조를 끝내지 못했습니다.", "unexpected": "예상하지 못한 오류입니다.",
 }
 NOTICES = {
+    "note": "원문과 함께 내부 검수 메모를 기록했습니다. 기사와 대조 판정은 그대로입니다.",
     "warning": "이 경고의 원문과 예외 사유를 기록했습니다. 남은 검수 항목을 확인하세요.",
     "converted": "병기를 변경하고 새 버전을 대조했습니다. 선별과 번안 확인 후 승인하세요.",
     "selected": "선별 결과를 기록했습니다. 현재 판정과 남은 확인 사항을 살펴보세요.",
@@ -351,12 +353,57 @@ def _source(v: dict) -> str:
         address = f'<a href="{e(item.original_url)}" target="_blank" rel="noopener noreferrer">{e(item.original_url)}</a>'
     else:
         address = e(item.original_url) or "알 수 없음"
+    posted = (f'{e(item.published_at)}<br>한국시간 {when(item.published_at)}' if item.published_at
+              else "알 수 없음")
     return f"""<dl class="source"><dt>출처</dt><dd>{e(item.source_name) or "알 수 없음"}</dd>
-<dt>게시</dt><dd>{when(item.published_at)}</dd><dt>주소</dt><dd class="url">{address}</dd></dl>
+<dt>게시</dt><dd>{posted}<br>사건일과 발언일은 원문에서 확인하세요.</dd><dt>주소</dt><dd class="url">{address}</dd></dl>
 <h3>{e(item.title)}</h3><div class="text">{paragraphs(item.body_text)}</div>"""
 
 
-def _guidance(v: dict) -> str:
+def _note_editor(page: Page, v: dict) -> str:
+    context = v.get("note_context")
+    if not context:
+        return ""
+    article, state = v["article"], v["review_state"]
+    notes, sources = context["notes"], context["sources"]
+    parts = ['<h3>원문 단서와 메모 정정</h3><p class="hint">단어로 찾은 검토 후보입니다. 모델 메모의 문장 번호와 '
+             '분류는 틀릴 수 있습니다. 빈 항목도 원문과 비교하세요.</p>']
+    for ref, ids in context["links"].items():
+        key, text = notes[ref]
+        if ref in context["misplaced"]:
+            parts.append(f'<p class="bad">내용·분류 재확인 · {e(text)}</p>')
+        if not ids or any(sid not in sources for sid in ids):
+            parts.append(f'<p class="bad">근거 번호 누락 또는 불일치 · {e(text)}</p>')
+        for sid in ids:
+            if sid in sources:
+                parts.append(f'<p class="cite">모델이 지목한 {NOTE_LABELS[key]} 근거 · {sid} · {e(sources[sid].text)}</p>')
+    for key, sid in context["cues"]:
+        if not any(notes[ref][0] == key and sid in ids for ref, ids in context["links"].items()):
+            parts.append(f'<p>{NOTE_LABELS[key]} 후보 · 연결된 모델 메모 없음</p>'
+                         f'<p class="cite">{sid} · {e(sources[sid].text)}</p>')
+    current = [row for row in state.history if row["action"] == "note"
+               and row["revision"] == article.revision and row["data"]["source_key"] == state.report["source_key"]]
+    if current:
+        parts.append("<h3>이 버전의 편집자 메모 · 최신순</h3>" + _review_history(current))
+    if article.status in OPEN and sources:
+        targets = "".join(f'<option value="{ref}">{NOTE_LABELS[key]} · {e(text)}</option>'
+                          for ref, (key, text) in notes.items())
+        kinds = "".join(f'<option value="{key}">{label}</option>' for key, label in NOTE_LABELS.items())
+        choices = "".join(f'<option value="{sid}">{sid} · {e(span.text)}</option>'
+                          for sid, span in sources.items())
+        parts.append(f"""<details><summary>누락된 메모 추가 또는 분류 정정</summary>
+<form method="post" action="/review-note">
+{page.hidden(id=article.id, revision=article.revision, review_token=state.token)}
+<label>대상<select name="target"><option value="new">누락된 메모 추가</option>{targets}</select></label>
+<label>검수 분류<select name="kind" required><option value="">선택</option>{kinds}</select></label>
+<label>근거로 확인한 원문<select name="sentence" required><option value="">문장 선택</option>{choices}</select></label>
+<label>정정 내용과 판단 근거<textarea name="reason" rows="3" maxlength="1000" required></textarea></label>
+<p class="hint">저장된 버전에만 기록합니다. 기사 수정은 먼저 저장하세요. 이 기록으로 경고가 해제되지 않습니다.</p>
+<button class="plain">내부 메모 기록</button></form></details>""")
+    return "".join(parts)
+
+
+def _guidance(page: Page, v: dict) -> str:
     kind = v["report"].get("classification")
     generated = v["notes"].get("generation")
     if not kind and not generated:
@@ -386,9 +433,10 @@ def _guidance(v: dict) -> str:
 <h3>최초 초안 검수 메모</h3><p class="hint">공개 본문에서 제외됩니다. 핵심 주장 근거는 원문 대조 결과에서 문장별로 확인하세요.</p>"""
         if generated.get("name_changes"):
             result += _policy(generated["review_policy"]) + _name_changes(generated["name_changes"])
-        for key, label in (("unverified", "미확인 사항"), ("notation_exceptions", "표기 예외")):
+        for key, label in NOTE_LABELS.items():
             values = generated["review"].get(key, [])
             result += f'<p>{label} · {e(" / ".join(values) or "기록 없음")}</p>'
+        result += _note_editor(page, v)
     return result + "</section>"
 
 
@@ -622,6 +670,11 @@ def _review_history(history) -> str:
                                for k, v in result["values"].items()
                                if k in RULE_FACTS and k != "source_type" and v is not None)
             basis = " · ".join(filter(None, (data["title"], values, _rule_reason(data["basis"]))))
+        elif event["action"] == "note":
+            original = data["original"]
+            label = ("메모 정정 · " if original else "메모 추가 · ") + NOTE_LABELS[data["kind"]]
+            basis = (f'{NOTE_LABELS[original[0]]} · {original[1]} → ' if original else "")
+            basis += f'{data["sentence"]} · {data["span"]["text"]}'
         elif event["action"] == "warning":
             p = data["problem"]
             label = f'{FIELD_NAMES[data["field"]]} 표기·표현 예외 · {p["draft"]} · {p["code"]}'
@@ -681,7 +734,7 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
 <div class="head"><div><h1>{e(a.title)}</h1><p class="meta">{chip(STATES[v["state"]])}{chip(CHECKS[v["verification_status"]])}<span>버전 {a.revision}</span><span>최초 초안 · {e(_origin(notes))}</span></p>{news}</div>
 <p class="jump"><a href="#h-source">원문 ↓</a> <a href="#h-facts">대조 결과 ↓</a> <a href="#decision">결정 ↓</a></p></div>{alert}{kept}
 <div class="cols"><div class="stack"><section class="panel" aria-labelledby="h-draft"><h2 id="h-draft">기사 초안</h2>{_draft(page, v, typed, editing)}</section>
-{_guidance(v)}
+{_guidance(page, v)}
 <section class="panel" id="conversion"><h2>본문 수치·한국시각 병기</h2>{_conversion_panel(page, v)}</section></div>
 <div class="stack"><section class="panel" aria-labelledby="h-source"><h2 id="h-source">원문</h2>{_source(v)}</section>
 <section class="panel" id="selection"><h2>기사 선별</h2>{news}{_selection(page, v)}</section>

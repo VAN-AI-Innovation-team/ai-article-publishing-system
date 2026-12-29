@@ -148,6 +148,9 @@ class _Checker:
             if uncertain.search(" ".join(texts)) and re.search(r"확정|확실|결정했다|완료했다", claim.text):
                 add("certainty_changed", "needs_review",
                     "원문의 가능성·계획을 확정된 사실로 바꾸지 않았는지 확인하세요.", evidence=" / ".join(texts))
+            if _capacity_stated_as_output(cited_text, claim.text):
+                add("capacity_as_output", "needs_review",
+                    "원문의 생산 능력을 실제 생산량으로 단정했는지 확인하세요.", evidence=" / ".join(texts))
             add("cross_language", "needs_review",
                 "원문과 언어가 달라 문장 의미를 자동으로 대조할 수 없습니다.", evidence=" ".join(texts))
         elif texts:
@@ -171,12 +174,22 @@ class _Checker:
         source = figures(cited)
         for token in figures(claim.text):
             severity, code, message, match = _compare_figure(token, source)
+            if token.kind == "date" and severity == "normal":
+                # Same numbers alone don't establish what happened on which day.
+                role = _date_role(claim.text, token)
+                roles = {_date_role(cited, s) for s in source
+                         if s.kind == "date" and _compare_date(token.value, s.value) == _OK}
+                if role and role not in roles and roles - {None}:
+                    add("date_role_changed", "needs_review",
+                        "사건 일정과 발언·발표 날짜가 바뀌었는지 원문에서 확인하세요.", token, evidence=cited)
             if severity == "error":
                 elsewhere = _compare_figure(token, self.figures)
                 if elsewhere[0] != "error":
                     severity, code, match = "needs_review", "figure_outside_citation", elsewhere[3]
                     message = "원문에는 있으나 연결된 근거 문장에는 없습니다."
             if severity != "normal":
+                if token.kind == "date":
+                    message += " 게시 시각만으로 사건일이나 발언일을 보충할 수 없습니다."
                 add(code, severity, f"{message} (초안: {token.text})", token,
                     evidence=match.text if match else "")
 
@@ -513,6 +526,27 @@ def _compare_number(a: tuple, b: tuple):
         return "error", "unit_changed", "단위가 원문과 다릅니다."
     if "~" in marks and unit == real_unit and real and abs(value - real) / abs(real) <= 0.05:
         return "needs_review", "figure_rounded", "원문 수치를 어림값으로 바꿨습니다."
+    return None
+
+
+def _capacity_stated_as_output(cited: str, text: str) -> bool:
+    """Match an explicit capacity figure, not an unrelated count or the type of product."""
+    pattern = r"\bcan\s+(?:make|produce|manufacture)\s+(?:up to\s+)?(\d+(?:,\d{3})*)(?!\d|\.\d)"
+    for match in re.finditer(pattern, cited, re.I):
+        quantity = match[1].replace(",", "")
+        if re.search(rf"(?<![\d.]){quantity}(?![\d.])[^.!?\n]{{0,24}}"
+                     r"(?:(?:생산|제조)(?:한다|하며|하고|해|했다|했으며)|만든다|만들었다)", text.replace(",", "")):
+            return True
+    return False
+
+
+def _date_role(text: str, token: Token) -> str | None:
+    """Only flag explicit conflicts. Never use the publication timestamp as evidence."""
+    following = text[token.end:].lstrip()
+    if re.match(r"(?:에\s*)?(?:밝혔|말했|전했|발표했|보도했|설명했|공지했)", following):
+        return "statement"
+    if re.match(r"부터|까지|(?:에\s*)?(?:개장|개관|개막|개최|시행|착공|마감|가동|시작)", following):
+        return "event"
     return None
 
 
