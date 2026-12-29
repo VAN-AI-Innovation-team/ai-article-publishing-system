@@ -539,6 +539,11 @@ class EditorDesk:
             conversion = {"base": previous["base"], "rows": rows, "revision": updated.revision}
             self.recheck(article_id, updated.revision, role, prior=review.report,
                          conversion=conversion if rows else None)
+            if form["action"] == "remove":
+                state = self._review_state(updated, self.ws.evidence(article_id, updated.revision))
+                self.reviews.record(updated, state, "remove_conversion", actor, reason, {
+                    "previous_revision": revision, "source": asdict(option.source),
+                })
 
     def _decision_context(self, article_id, revision, role, token, reason):
         article = self.check_revision(article_id, revision)

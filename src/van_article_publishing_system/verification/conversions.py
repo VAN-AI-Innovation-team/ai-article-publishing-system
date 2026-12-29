@@ -52,9 +52,12 @@ _CLOCK = (r"(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2})|"
 _TOKEN = re.compile(rf"(?<![\w.,:/$¥+−~-])(?:{_CLOCK}|{_UNIT}|{_MONEY})(?![A-Za-z0-9²³/:]|[.,]\d)")
 _DATE = re.compile(r"(?<!\d)(?:[0-9]{4}년 *[0-9]{1,2}월 *[0-9]{1,2}일|[0-9]{4}-[0-9]{2}-[0-9]{2})(?!\d)")
 _ZONE = re.compile(rf"(?<![A-Za-z])(?:UTC(?:[+-][0-9]{{2}}:[0-9]{{2}})?|{_options(CITIES)})(?![A-Za-z0-9:])")
-_WON = re.compile(r"₩|KRW|[0-9][0-9,. ]*[천만억조]? *원")
+_WON = re.compile(r"₩|KRW|[0-9][0-9,. ]*[십백천만억조]* *원")
 _QUOTE = re.compile("[\"'“”‘’「」『』«»„‹›]")
 _PARENTHETICAL = re.compile(r"[(（][^()（）\n]*\d[^()（）\n]*[)）]")
+_PARTICLE = re.compile(
+    r"(?:[은는이가을를의과와로에씩도]|까지|부터|에서|으로|로는|에는|에도|으로는|"
+    r"이다|다|이며|이고|입니다|였다|이었다|이다가|이라고|라고|인|짜리)(?![가-힣])")
 
 
 def unverified_annotation(text: str, sources: list[str]) -> bool:
@@ -87,6 +90,12 @@ def _problem(kind, match, sentence):
             or kind != "time" and re.search(r"\d *[십백천만억조]*$|최대$|최소$|마이너스$|시속$", left)
             or re.match(r"[-+−–~∼/×%0-9(（]|당|제곱|이상|이하|미만|초과|반|간|초", right)):
         return "직접인용·복합 수치·한정 조건은 원문 그대로 두세요."
+    # Do not split compound nouns (마일리지) or convert one endpoint of a
+    # range written with two units. A supported range is a single token.
+    if (re.match(r"[가-힣]", sentence[match.end():]) and not _PARTICLE.match(right)
+            or re.match(r"(?:부터|에서|to\b) *[0-9]", right, re.I)
+            or re.search(r"(?:부터|에서|\bto)$", left, re.I) and re.search(r"\d", left)):
+        return "수치의 경계나 범위가 불명확해 일부만 환산할 수 없습니다."
     if kind == "money":
         if (match["prefix"] or match["suffix"]) not in CURRENCIES:
             return "통화가 불명확합니다. 달러·엔·파운드·기호만으로 통화를 추정하지 않습니다."

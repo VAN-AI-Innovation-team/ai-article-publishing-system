@@ -107,6 +107,7 @@ def test_unit_significance_and_ranges(text, expected):
 
 @pytest.mark.parametrize("text", [
     "3~1마일", "2~2마일", "8~9마일", "시속 20마일", "2마일/시간", "거리 3 ft³",
+    "100마일리지", "10마일부터 20마일", "1 million USD to 2 million USD",
     "가격은 10달러다.", "$150", "10파운드", "USD 3,12.5", "USD 2.5M", "1억 2000만 USD",
     "-30 USD", "10~20 USD", "1.5 USD(약 15원)", "1 USD 이상", "‘10마일’", '그는 "10마일"이라고 말했다.',
 ])
@@ -191,7 +192,10 @@ def test_recalculate_and_bind_final_approval_after_restart(desk):
 def test_remove_and_replace_requires_new_revision(desk):
     original = fields(desk)["body"]
     convert(desk, "money")
-    convert(desk, "money", "remove")
+    convert(desk, "money", "remove", reason="새 환율 근거 확인 필요")
+    removed = restart(desk).evidence_view("story", 3)["decisions"][-1]
+    assert removed["action"] == "remove_conversion" and removed["reason"] == "새 환율 근거 확인 필요"
+    assert removed["data"]["previous_revision"] == 2
     assert fields(desk)["body"] == original
     assert not desk.notes("story", 3).get("conversion")
     convert(desk, "money", rate="3")

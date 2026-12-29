@@ -470,6 +470,9 @@ def _review_history(history) -> str:
                                for k, v in result["values"].items()
                                if k in RULE_FACTS and k != "source_type" and v is not None)
             basis = " · ".join(filter(None, (data["title"], values, _rule_reason(data["basis"]))))
+        elif event["action"] == "remove_conversion":
+            label = "본문 병기 취소"
+            basis = f'버전 {data["previous_revision"]} · {data["source"]["text"]}'
         else:
             label = f'{FIELD_NAMES[data["field"]]} 번안 확인'
             basis = data["text"] + " ← " + " / ".join(s["text"] for s in data["spans"])
@@ -530,7 +533,7 @@ def article(page: Page, v: dict, *, typed: dict | None = None, mine: dict | None
 <p class="hint">제목 단어가 겹쳐 자동으로 찾은 제안입니다. 같은 사안인지는 사람이 판단하세요.</p>{_related(related)}</section>
 <section class="panel" aria-labelledby="h-cards"><h2 id="h-cards">사실 카드</h2><details><summary>원문에서 뽑은 사실 {len(notes.get("facts", []))}개 보기</summary>{_fact_cards(notes)}</details></section></div>
 <div class="cols"><section class="panel" id="decision" aria-labelledby="h-dec"><h2 id="h-dec">결정</h2>{_decision(page, v, editing, reason)}</section>
-<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2><h3>선별과 번안 확인</h3>{_review_history(v["review_state"].history)}{_timeline(v)}{flag}</section></div>"""
+<section class="panel" aria-labelledby="h-log"><h2 id="h-log">처리 기록</h2><h3>선별과 번안 확인 · 병기 취소</h3>{_review_history(v["review_state"].history)}{_timeline(v)}{flag}</section></div>"""
 
 
 # --- other screens ---
