@@ -58,7 +58,7 @@ class Token:
 
 # --- quotes -----------------------------------------------------------------
 
-_DOUBLE = re.compile(r'“([^“”\n]+)”|"([^"\n]+)"|「([^」\n]+)」|『([^』\n]+)』')
+_DOUBLE = re.compile(r'“([^“”\n]+)”|"([^"\n]+)"|「([^」\n]+)」|『([^』\n]+)』|«([^»\n]+)»')
 _SINGLE = re.compile(r"‘([^‘’\n]+)’|(?<![A-Za-z0-9])'(?!\d\d\s?년)([^'\n]+)'(?![A-Za-z])")
 
 
@@ -75,7 +75,8 @@ def quotes(text: str) -> list[Token]:
 
 
 def unbalanced_quotes(text: str) -> bool:
-    return text.count('"') % 2 == 1 or text.count("“") != text.count("”")
+    return (text.count('"') % 2 == 1
+            or any(text.count(a) != text.count(b) for a, b in ("“”", "「」", "『』", "«»")))
 
 
 def squash(text: str) -> str:

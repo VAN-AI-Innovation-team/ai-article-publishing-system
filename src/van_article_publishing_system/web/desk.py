@@ -26,7 +26,7 @@ from van_article_publishing_system.publishing.metadata import Metadata
 from van_article_publishing_system.verification import conversions
 from van_article_publishing_system.verification.models import FIELDS
 from van_article_publishing_system.web.reviews import (
-    ReviewLog, checked_report, parse_selection, selection_key, source_key,
+    ReviewLog, check_rendered_expressions, checked_report, parse_selection, selection_key, source_key,
 )
 from van_article_publishing_system.web.pipeline import ROOT, Checked, Excluded, NewsPipeline, ProcessingError
 
@@ -534,6 +534,7 @@ class EditorDesk:
                 elif form.get("action") != "remove" or len(rows) == len(previous["rows"]):
                     raise DeskError("병기할 구간이나 취소할 병기를 다시 선택하세요.")
                 body = conversions.render(previous["base"], options, rows)
+                check_rendered_expressions(previous["base"], body, self.pipeline.settings)
             except conversions.ConversionError as exc:
                 raise DeskError(str(exc)) from None
             updated = self._edit_body(article, body, actor, role)
@@ -574,6 +575,24 @@ class EditorDesk:
             self.reviews.record(article, state, "selection", ROLES[role], reason, {
                 "previous": state.candidate, "result": result, "automatic": evaluated.decision,
                 "basis": evaluated.reason, "source": item.original_url, "title": item.title,
+            })
+
+    def confirm_warning(self, article_id, revision, role, token, index, problem_index, reason):
+        with self.ws.lock:
+            article, state, item = self._decision_context(article_id, revision, role, token, reason)
+            claims = state.report.get("claims", [])
+            if (type(index) is not int or type(problem_index) is not int or not 0 <= index < len(claims)
+                    or not 0 <= problem_index < len(claims[index]["problems"])):
+                raise DeskError("확인할 문장과 경고를 선택하세요.")
+            claim = claims[index]
+            problem = claim["problems"][problem_index]
+            if problem.get("review_index") != (index, problem_index):
+                raise DeskError("원문과 대조해 예외로 처리할 수 있는 경고만 선택하세요.")
+            self.reviews.record(article, state, "warning", ROLES[role], reason, {
+                "index": index, "problem_index": problem_index, "field": claim["field"],
+                "text": claim["text"], "source": item.original_url, "spans": claim["spans"],
+                "problem": {k: v for k, v in problem.items() if k != "review_index"},
+                "policy": state.report["review_policy"],
             })
 
     def confirm_translation(self, article_id, revision, role, token, index, reason):
@@ -620,8 +639,7 @@ class EditorDesk:
             if problems:
                 raise DeskError("아직 승인할 수 없습니다. " + problems[0])
             self._decide(article_id, revision, role, "approve")
-            if "conversion" in view["report"]:
-                self.reviews.bind_approval(view["article"], view["review_token"])
+            self.reviews.bind_approval(view["article"], view["review_token"])
 
     def reject(self, article_id: str, revision: int, role: str, reason: str):
         with self.ws.lock:

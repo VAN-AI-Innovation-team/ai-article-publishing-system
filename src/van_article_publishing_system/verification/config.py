@@ -6,14 +6,24 @@ rule set would let bad drafts pass.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import yaml
 
 
-def read_yaml(path: str | Path) -> dict:
+class _RuleLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise yaml.YAMLError("Duplicate rule key")
+        return mapping
+
+
+def read_yaml(path: str | Path, *, strict=False) -> dict:
     try:
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        data = yaml.load(Path(path).read_text(encoding="utf-8"),
+                         Loader=_RuleLoader if strict else yaml.SafeLoader)
     except yaml.YAMLError as exc:
         raise ValueError(f"{path}: invalid YAML") from exc
     if not isinstance(data, dict) or type(data.get("confirmed")) is not bool:
@@ -99,3 +109,29 @@ def load_lexicon(path: str | Path) -> Lexicon:
         english=_english(data.get("english"), path),
         confirmed=data["confirmed"],
     )
+
+
+@dataclass(frozen=True, slots=True)
+class Approval:
+    """A file is reviewed as a unit. Only an opaque source id belongs here."""
+
+    version: str
+    source: str
+    approved_by: str
+    approved_at: str
+    mode: str
+
+
+def approval(data: dict, key: str, path) -> Approval | None:
+    if not data["confirmed"]:
+        if set(data) != {"confirmed", key}:
+            raise ValueError(f"{path}: sample files cannot declare approval")
+        return None
+    record = data.get("approval")
+    if (set(data) != {"confirmed", key, "approval"} or not isinstance(record, dict)
+            or set(record) != {"version", "source", "approved_by", "approved_at", "mode"}
+            or not all(isinstance(v, str) and v.strip() and v.isprintable() for v in record.values())
+            or record["mode"] not in ("synthetic", "editorial")
+            or datetime.fromisoformat(record["approved_at"]).utcoffset() is None):
+        raise ValueError(f"{path}: approved rules require version, source, approver, timestamp and mode")
+    return Approval(**record)

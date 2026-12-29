@@ -183,8 +183,13 @@ class NewsPipeline:
             "unconfirmed": list(result.unconfirmed_config),
             "planted": canonical_url(item.original_url) in self.planted,
         }
-        return DraftPackage(result.article_fields(),
-                            _checked(document, result.draft, result.report, 1, kind), notes)
+        checked = _checked(document, result.draft, result.report, 1, kind, result.review_policy)
+        changes = [{"field": field, **asdict(c), "spans": checked.report["claims"][c.claim]["spans"]}
+                   for field, c in result.name_changes]
+        checked.report["name_changes"] = changes
+        # Keep the initial changes even if a later check replaces the report for revision 1.
+        notes["generation"].update(name_changes=changes, review_policy=result.review_policy)
+        return DraftPackage(result.article_fields(), checked, notes)
 
     def selection_facts(self, item: CollectedItem) -> NewsEvidence:
         known = self.news_evidence.get(canonical_url(item.original_url), NewsEvidence())
@@ -203,14 +208,15 @@ class NewsPipeline:
         if not item.full_text_collected:
             raise ProcessingError("no_full_text")
         document = adapter.document_from_item(item)
-        draft = draft_from_text(fields, document, self.settings)
+        settings, unavailable = self.settings.for_source(document)
+        draft = draft_from_text(fields, document, settings)
         if prior and item.source_type == "foreign_media":
             draft = retain_citations(draft, fields, document, prior)
-        report = verify_draft(draft, document, self.settings.lexicon, self.settings.names)
+        report = verify_draft(draft, document, settings.lexicon, settings.names)
         kind = classify(document, self.settings.categories)
-        report = Report((*kind.restrictions(), *check_expressions(draft, self.settings.expressions),
+        report = Report((*kind.restrictions(), *unavailable, *check_expressions(draft, settings.expressions),
                          *report.findings), report.checked_claims)
-        return _checked(document, draft, report, revision, kind)
+        return _checked(document, draft, report, revision, kind, self.settings.review_policy())
 
 
 def retain_citations(draft: Draft, fields, document, prior) -> Draft:
@@ -240,12 +246,16 @@ def draft_from_text(fields: Mapping[str, str], document: SourceDocument, setting
     names with the paired sentence. No shared word means no citation, which is blocked.
     """
     spans = [s.span for s in split_document(document, settings.lexicon)]
+    names = settings.names.for_document(document, settings.lexicon)
+    normalized = [names.normalize(s.text)[0] for s in spans]
     stems = [{w[0].casefold() for w in words(s.text)} for s in spans]
     claims = []
     for name in FIELDS:
         for start, end in sentences(fields[name]):
             text = fields[name][start:end]
             exact = [s for s in spans if squash(s.text) == squash(text)]
+            if not exact:
+                exact = [s for s, variant in zip(spans, normalized) if squash(variant) == squash(text)]
             if exact:
                 best = exact[:1]
             else:
@@ -261,7 +271,7 @@ def draft_from_text(fields: Mapping[str, str], document: SourceDocument, setting
 
 
 def _checked(document: SourceDocument, draft: Draft, report: Report, revision: int,
-             kind: Classification) -> Checked:
+             kind: Classification, policy: dict) -> Checked:
     evidence = adapter.evidence(document, draft, report, revision=revision)
     if evidence.status == "normal" and report.status != "normal":
         raise ProcessingError("verification")  # the gate must never be looser than the checker
@@ -273,12 +283,16 @@ def _checked(document: SourceDocument, draft: Draft, report: Report, revision: i
         "problems": [_problem(f) for f in report.findings if f.claim == index and f.severity != "info"],
     } for index, claim in enumerate(draft.claims)]
     general = [_problem(f) for f in report.findings if f.claim is None and f.severity != "info"]
-    return Checked(evidence, {"claims": claims, "general": general, "classification": kind.to_dict()})
+    protected = [_problem(f) | {"field": f.field, "claim": f.claim}
+                 for f in report.findings if f.code == "quoted_name"]
+    return Checked(evidence, {"claims": claims, "general": general, "classification": kind.to_dict(),
+                              "review_policy": policy, "protected_names": protected})
 
 
 def _problem(finding) -> dict:
     return {"code": finding.code, "severity": finding.severity, "message": finding.message, "draft": finding.text,
-            "evidence": finding.evidence, "suggestion": finding.suggestion}
+            "evidence": finding.evidence, "suggestion": finding.suggestion,
+            "start": finding.start, "end": finding.end}
 
 
 def is_fictional(url: str) -> bool:
@@ -291,7 +305,7 @@ def is_fictional(url: str) -> bool:
 
 # --- Change outlets or the draft provider here -------------------------------
 
-def build_pipeline(data: str | Path) -> NewsPipeline:
+def build_pipeline(data: str | Path, *, review_rules: Path | None = None) -> NewsPipeline:
     """The demo chain: fictional local outlets, offline drafting, no network or key.
 
     ``provider`` is fixed on purpose. Reading it from the environment could start paid
@@ -302,6 +316,7 @@ def build_pipeline(data: str | Path) -> NewsPipeline:
     planted = read("planted_errors.yaml")
     return NewsPipeline(
         collection_config=DEMO / "collection.yaml", data=Path(data), provider=PlantedErrors(planted),
+        settings=load_settings(ROOT / "config" / "ai_processing", review_rules=review_rules),
         label="원문 문장을 골라 옮김 (AI 연결 없음)",
         notice="기사와 매체는 모두 지어낸 예시입니다. AI가 연결되어 있지 않아 초안은 원문 문장을 골라 옮긴 것입니다.",
         news_evidence=read("news_evidence.yaml"), planted=planted)

@@ -770,3 +770,41 @@ def test_old_approved_draft_needs_new_review_before_sending(tmp_path, site):
     assert len(restored.cms.drafts()) == 1
     assert restored.ws.review.history(key)[0].actor == "old chief"
     assert restored.view(key)["state"] == "sent"
+
+
+def test_review_local_rules_per_occurrence_over_http(tmp_path):
+    rules = chain.ROOT / "tests/fixtures/ai_processing/review_rules"
+    desk = EditorDesk(tmp_path / "review.sqlite", build_pipeline(tmp_path, review_rules=rules))
+    item = CollectedItem("rules", "sample", "합성", "http://rules.test/story",
+                         "2026-01-01T09:00:00+09:00", "가상단의 행사",
+                         "가상단은 행사를 연다. 가상시 최초 행사로 알려졌다.",
+                         True, source_type="domestic_press_release")
+    assert desk._draft(item) == "drafted"
+    server = serve(desk)
+    try:
+        web = Browser(server)
+        key, path = item.item_id, "/article?id=rules"
+        assert web.post("/save", **fields(server, key))[0] == 303
+        assert select_article(server, web, key)[0] == 303
+        detail = web.get(path)
+        for label in ("가상단은 → 가상센터는", "합성 시험", "fixture-1", "TEST-DESK",
+                      "출처 확인 필요", "단정·과장 경고", "가상시 최초 행사로 알려졌다."):
+            assert label in detail
+        web.role("approver")
+        for remaining in (4, 3, 2, 1):
+            assert web.post("/approve", **fields(server, key))[0] == 422
+            forms = re.findall(r'<form method="post" action="/warning">(.*?)</form>', web.get(path), re.S)
+            assert len(forms) == remaining
+            form = dict(re.findall(r'name="(\w+)" value="([^"]*)"', forms[0]))
+            assert web.post("/warning", **form, reason=" ")[0] == 422
+            assert web.post("/warning", **dict(form, problem="99"), reason="잘못된 경고")[0] == 422
+            assert web.post("/warning", **form, reason="원문 대조 <내부 판단>")[0] == 303
+            assert web.post("/warning", **form, reason="중복 확인")[0] == 409
+        assert "표기·표현 확인" in web.get(path)
+        assert "&lt;내부 판단&gt;" in web.get("/evidence?id=rules&revision=1")
+        assert web.post("/approve", **fields(server, key))[0] == 303
+        assert send(server, web, key) == 303
+        payload = str(desk.cms.drafts()[0]["payload"])
+        assert "가상센터" in payload and "내부 판단" not in payload and "TEST-DESK" not in payload
+    finally:
+        stop(server)
