@@ -173,6 +173,8 @@ _UNITS = {
     "원": "원", "won": "원", "달러": "달러", "dollars": "달러", "유로": "유로", "euros": "유로",
     "엔": "엔", "위안": "위안", "파운드": "파운드",
     "명": "명", "인": "명", "people": "명", "employees": "명", "workers": "명",
+    "상자": "상자", "박스": "상자", "box": "상자", "boxes": "상자",
+    "개의 상자": "상자", "개의 박스": "상자",
     "개월": "개월", "months": "개월", "개국": "개국", "개사": "개사", "개": "개", "곳": "곳",
     "건": "건", "대": "대", "척": "척", "채": "채", "가구": "가구", "세대": "가구", "마리": "마리",
     "권": "권", "장": "장", "편": "편", "표": "표", "석": "석", "점": "점", "배": "배", "차례": "회",
@@ -189,21 +191,21 @@ _NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _MULT = r"(?:[십백천]?(?:만(?!큼|에\s)|억|조(?!각|항|치|사))|[십백천])"
 _CHAIN = rf"{_NUM}(?:\s?{_MULT}(?:\s?{_NUM}(?!\s?[년월일]|\d))?)*"
 _NUMBER = re.compile(
-    rf"(?P<pre>약|최소|최대|최고|총|제)?\s?(?P<cur>US\$|\$|₩|€|¥|£)?\s?"
+    rf"(?P<pre>약|최소|최대|최고|총|제|(?i:\bup to\b))?\s?(?P<cur>US\$|\$|₩|€|¥|£)?\s?"
     rf"(?<![A-Za-z\d.])(?P<num>{_CHAIN})(?P<yeo>\s?여)?"
     rf"(?:\s?(?P<eng>thousand|million|billion|trillion|bn|mn)\b)?\s?(?P<unit>{_UNIT})?"
     rf"(?P<dae>대(?=로|의|에|를|가|는|다|까지|[^{HANGUL}]|$))?(?:\s?(?P<post>이상|이하|미만|초과|가량|정도|안팎|쯤|넘))?")
 _CURRENCY = {"US$": "달러", "$": "달러", "₩": "원", "€": "유로", "¥": "엔", "£": "파운드"}
 _NATIVE = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8,
            "아홉": 9, "열": 10}
-_COUNTERS = "명|곳|개월|개국|개사|개|건|차례|번째|번|배|살|대|척|채|가지|마리"
+_COUNTERS = "명|곳|개월|개국|개사|개|건|차례|번째|번|배|살|대|척|채|가지|마리|상자|박스"
 _NATIVE_RE = re.compile(rf"(?<![{HANGUL}\d])(?:(열)\s?)?({'|'.join(_NATIVE)})\s?({_COUNTERS})(?=[^{HANGUL}]|$|"
                         rf"{'|'.join(JOSA)}|씩|째)")
 _SINO = {c: i for i, c in enumerate("일이삼사오육칠팔구", 1)}
 _SINO_RE = re.compile(r"(?<![가-힣\d])(수)?([일이삼사오육칠팔구십백천만억조]*[십백천만억조])\s?"
-                      r"(원|달러|명|유로|엔|개|건|가구|톤)")
+                      r"(원|달러|명|유로|엔|개|건|가구|톤|상자|박스)")
 _QUALIFIER = {"약": "~", "여": "~", "대": "~", "가량": "~", "정도": "~", "안팎": "~", "쯤": "~",
-              "이상": ">=", "최소": ">=", "이하": "<=", "최대": "<=", "미만": "<", "초과": ">", "넘": ">"}
+              "이상": ">=", "최소": ">=", "이하": "<=", "최대": "<=", "up to": "<=", "미만": "<", "초과": ">", "넘": ">"}
 
 
 def _parse_digits(raw: str) -> Decimal:
@@ -249,10 +251,11 @@ def _numbers(text: str, taken: list[tuple[int, int]]) -> list[Token]:
             continue
         value = _parse_digits(match["num"]) * _ENGLISH.get(match["eng"] or "", 1)
         unit = _CURRENCY.get(match["cur"] or "", unit)
-        marks = [match["pre"], (match["yeo"] or "").strip(), match["dae"], match["post"]]
+        prefix = (match["pre"] or "").lower()
+        marks = [prefix, (match["yeo"] or "").strip(), match["dae"], match["post"]]
         qualifiers = tuple(sorted({_QUALIFIER[m] for m in marks if m in _QUALIFIER}))
         begin = match.start("cur") if match["cur"] else start
-        if match["pre"] in _QUALIFIER:
+        if prefix in _QUALIFIER:
             begin = match.start("pre")
         body = text[begin:end]
         found.append(Token("number", begin, begin + len(body.rstrip()), body.rstrip(),
