@@ -231,7 +231,8 @@ class Handler(BaseHTTPRequestHandler):
             desk.cms.mode = form["mode"]
             self._redirect("/cms", "mode")
         elif path in ("/save", "/approve", "/reject", "/send", "/recheck", "/flag", "/reconcile",
-                      "/selection", "/translation", "/warning", "/reopen", "/conversion", "/thumbnail-rights"):
+                      "/selection", "/translation", "/warning", "/reopen", "/conversion", "/thumbnail-rights",
+                      "/review-note"):
             self._change(path, form)
         else:
             raise Refused(404, "없는 기능입니다.")
@@ -257,6 +258,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/conversion":
                 desk.convert(article_id, revision, self.role, token, form)
                 code = "converted"
+            elif path == "/review-note":
+                desk.correct_note(article_id, revision, self.role, token, reason, form)
+                code = "note"
             elif path == "/selection":
                 desk.select(article_id, revision, self.role, token, reason, form)
                 code = "selected"
