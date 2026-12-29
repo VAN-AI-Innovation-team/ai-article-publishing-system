@@ -11,7 +11,7 @@ import json
 import sqlite3
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Mapping
 from urllib.parse import urlsplit
 
 import yaml
@@ -27,7 +27,9 @@ from van_article_publishing_system.generation.facts import split_document
 from van_article_publishing_system.generation.pipeline import (
     MAX_SENTENCE_CHARS, MAX_SENTENCES, Settings, load_settings, process,
 )
-from van_article_publishing_system.generation.providers import DraftProvider, DraftRequest, ExtractiveProvider
+from van_article_publishing_system.generation.providers import (
+    DraftProvider, DraftRequest, ExtractiveProvider, OllamaProvider,
+)
 from van_article_publishing_system.generation.store import ResultStore
 from van_article_publishing_system.processing.candidates import NewsEvidence, evaluate_candidate, load_rules
 from van_article_publishing_system.processing.normalization import NormalizedFeedItem
@@ -95,14 +97,13 @@ class PlantedErrors:
 class NewsPipeline:
     def __init__(self, *, collection_config: Path, data: Path, provider: DraftProvider,
                  label: str, notice: str, news_evidence: Mapping[str, dict] | None = None,
-                 planted: Iterable[str] = (), settings: Settings | None = None):
+                 settings: Settings | None = None):
         self.label, self.notice, self.provider = label, notice, provider
         self.config = replace(load_collection_config(collection_config),
                               database=data / "collection.sqlite")
         self.settings = settings or load_settings(ROOT / "config" / "ai_processing")
         self.rules = load_rules(ROOT / "config" / "editorial_rules.yaml")
         self.news_evidence = {url: NewsEvidence(**values) for url, values in (news_evidence or {}).items()}
-        self.planted = frozenset(planted)
         self.results = ResultStore(data / "ai-results.sqlite")
 
     # --- collection ---
@@ -181,7 +182,8 @@ class NewsPipeline:
                 s.span.text for s in result.facts.sentences if s.id == f.sentence_id)}
                 for f in result.facts.facts if f.kind != "event"],
             "unconfirmed": list(result.unconfirmed_config),
-            "planted": canonical_url(item.original_url) in self.planted,
+            "planted": (isinstance(self.provider, PlantedErrors) and not kind.restrictions()
+                        and canonical_url(item.original_url) in self.provider.changes),
         }
         checked = _checked(document, result.draft, result.report, 1, kind, result.review_policy)
         changes = [{"field": field, **asdict(c), "spans": checked.report["claims"][c.claim]["spans"]}
@@ -204,13 +206,13 @@ class NewsPipeline:
 
     def verify(self, item: CollectedItem, fields: Mapping[str, str], revision: int,
                *, prior: dict | None = None) -> Checked:
-        """Recheck all claims. Keep valid citations for unchanged translated fields."""
+        """Recheck all claims. Keep valid citations for unchanged fields."""
         if not item.full_text_collected:
             raise ProcessingError("no_full_text")
         document = adapter.document_from_item(item)
         settings, unavailable = self.settings.for_source(document)
         draft = draft_from_text(fields, document, settings)
-        if prior and item.source_type == "foreign_media":
+        if prior:
             draft = retain_citations(draft, fields, document, prior)
         report = verify_draft(draft, document, settings.lexicon, settings.names)
         kind = classify(document, self.settings.categories)
@@ -220,7 +222,7 @@ class NewsPipeline:
 
 
 def retain_citations(draft: Draft, fields, document, prior) -> Draft:
-    """A lexical match cannot recover an explicit citation across languages.
+    """A lexical match can lose citations across languages or repeated passages.
 
     Reuse the original ranges only for an unchanged field of the same source.
     Never carry forward a confirmation or replace unknown source IDs.
@@ -305,18 +307,21 @@ def is_fictional(url: str) -> bool:
 
 # --- Change outlets or the draft provider here -------------------------------
 
-def build_pipeline(data: str | Path, *, review_rules: Path | None = None) -> NewsPipeline:
-    """The demo chain: fictional local outlets, offline drafting, no network or key.
-
-    ``provider`` is fixed on purpose. Reading it from the environment could start paid
-    calls and send source text to an outside company without anyone choosing that.
-    """
+def build_pipeline(data: str | Path, *, review_rules: Path | None = None,
+                   ollama_model: str | None = None) -> NewsPipeline:
+    """Only an explicit startup option enables local AI. Ignore provider environment variables."""
     def read(name):
         return yaml.safe_load((DEMO / name).read_text(encoding="utf-8")) or {}
-    planted = read("planted_errors.yaml")
+    if ollama_model is None:
+        provider = PlantedErrors(read("planted_errors.yaml"))
+        label = "원문 발췌 (AI 연결 없음)"
+        notice = "기사와 매체는 모두 지어낸 예시입니다. AI가 연결되어 있지 않아 새 초안은 원문 문장을 골라 옮깁니다."
+    else:
+        provider = OllamaProvider(ollama_model)
+        label = f"로컬 AI · Ollama {ollama_model}"
+        notice = f"가상 매체의 새 초안에 {label} 사용을 요청합니다. 기사별 작성 방식과 근거를 확인하세요."
     return NewsPipeline(
-        collection_config=DEMO / "collection.yaml", data=Path(data), provider=PlantedErrors(planted),
+        collection_config=DEMO / "collection.yaml", data=Path(data), provider=provider,
         settings=load_settings(ROOT / "config" / "ai_processing", review_rules=review_rules),
-        label="원문 문장을 골라 옮김 (AI 연결 없음)",
-        notice="기사와 매체는 모두 지어낸 예시입니다. AI가 연결되어 있지 않아 초안은 원문 문장을 골라 옮긴 것입니다.",
-        news_evidence=read("news_evidence.yaml"), planted=planted)
+        label=label, notice=notice,
+        news_evidence=read("news_evidence.yaml"))

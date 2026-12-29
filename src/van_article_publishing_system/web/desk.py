@@ -546,7 +546,7 @@ class EditorDesk:
                     if prior and not review.conversion_problem:
                         conversion = prior.get("conversion")
                 base_fields = {**fields, "body": conversion["base"]} if conversion else fields
-                if prior and item.source_type == "foreign_media":
+                if prior:
                     checked = self.pipeline.verify(item, base_fields, revision, prior=prior)
                 else:
                     checked = self.pipeline.verify(item, base_fields, revision)
