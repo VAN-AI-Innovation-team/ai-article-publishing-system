@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from issue11_editorial_review.editorial_review.service import ReviewError
 from van_article_publishing_system.verification.models import FIELDS
 from van_article_publishing_system.web import pages
-from van_article_publishing_system.web.desk import CMS_MODES, ROLES, Conflict, DeskError, EditorDesk
+from van_article_publishing_system.web.desk import CMS_MODES, IMAGE_FIELDS, ROLES, Conflict, DeskError, EditorDesk
 
 HOST = "127.0.0.1"
 MAX_BODY = 1_000_000
@@ -197,6 +197,8 @@ class Handler(BaseHTTPRequestHandler):
                             encoding="utf-8", errors="strict", max_num_fields=50)
         except ValueError:
             raise Refused(400, "잘못된 요청입니다.") from None
+        if any(len(values) != 1 for values in data.values()):
+            raise Refused(400, "같은 입력란이 중복되었습니다.")
         return {k: v[0].replace("\r\n", "\n") for k, v in data.items()}
 
     def _post(self):
@@ -229,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
             desk.cms.mode = form["mode"]
             self._redirect("/cms", "mode")
         elif path in ("/save", "/approve", "/reject", "/send", "/recheck", "/flag", "/reconcile",
-                      "/selection", "/translation", "/warning", "/reopen", "/conversion"):
+                      "/selection", "/translation", "/warning", "/reopen", "/conversion", "/thumbnail-rights"):
             self._change(path, form)
         else:
             raise Refused(404, "없는 기능입니다.")
@@ -241,14 +243,16 @@ class Handler(BaseHTTPRequestHandler):
         revision = int(number) if number.isdecimal() and len(number) < 10 else 0
         token = form.get("review_token", "")
         fields = {n: form[n] for n in FIELDS if n in form}
-        typed = {**fields, "category": form.get("category", ""), "tags": form.get("tags", "")}
-        complete = len(fields) == len(FIELDS)
+        image = {k: form[f"thumbnail_{k}"] for k in IMAGE_FIELDS if f"thumbnail_{k}" in form}
+        typed = {**fields, "category": form.get("category", ""), "tags": form.get("tags", ""), "image": image}
+        complete = len(fields) == len(FIELDS) and "category" in form and "tags" in form
         reason = form.get("reason", "")
         try:
             if path == "/save":
                 if not complete:
                     raise Refused(400, "잘못된 요청입니다.")
-                desk.save(article_id, revision, self.role, fields, typed["category"].strip(), typed["tags"], token)
+                desk.save(article_id, revision, self.role, fields, typed["category"].strip(), typed["tags"],
+                          token, image_fields=image)
                 code = "saved"
             elif path == "/conversion":
                 desk.convert(article_id, revision, self.role, token, form)
@@ -271,16 +275,22 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/reopen":
                 desk.reopen(article_id, revision, self.role)
                 code = "reopened"
-            elif path in ("/approve", "/reject"):
+            elif path in ("/approve", "/reject", "/thumbnail-rights"):
+                if not complete:
+                    raise Refused(400, "저장한 초안과 입력 내용을 확인할 수 없습니다.")
                 with desk.ws.lock:
                     desk.check_revision(article_id, revision)
-                    if complete and desk.has_unsaved(article_id, fields, typed["category"], typed["tags"]):
+                    if token != desk.view(article_id)["review_token"]:
+                        raise Conflict("저장된 정보나 대조 근거가 바뀌었습니다. 최신 내용을 확인하세요.")
+                    if desk.has_unsaved(article_id, fields, typed["category"], typed["tags"], image):
                         raise DeskError("저장하지 않은 수정이 있습니다. 먼저 저장하고 대조 결과를 확인해 주세요.")
-                    if path == "/approve":
+                    if path == "/thumbnail-rights":
+                        desk.thumbnail_rights(article_id, revision, self.role, token, form.get("action"))
+                    elif path == "/approve":
                         desk.approve(article_id, revision, self.role, token)
                     else:
                         desk.reject(article_id, revision, self.role, reason)
-                code = "approved" if path == "/approve" else "rejected"
+                code = {"/approve": "approved", "/reject": "rejected", "/thumbnail-rights": "rights"}[path]
             elif path == "/send":
                 desk.send(article_id, revision, self.role)
                 code = "sent"
@@ -294,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
                 desk.flag(article_id, self.role)
                 code = "flagged"
         except Conflict as exc:
-            self._article(article_id, status=409, error=str(exc), mine=fields if complete else None)
+            self._article(article_id, status=409, error=str(exc), mine=typed if complete else None)
         except (DeskError, ReviewError, ValueError) as exc:
             text = str(exc) if isinstance(exc, DeskError) else "지금 상태에서는 할 수 없는 일입니다. 최신 상태를 확인해 주세요."
             # Keep typed text unless the save already happened (then a new revision exists).

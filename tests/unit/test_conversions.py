@@ -216,6 +216,20 @@ def test_underlying_service_cannot_bypass_annotation_approval(desk):
         restart(desk).uploader.upload("story", 2, actor="chief", role="approver")
 
 
+def test_metadata_only_revision_rechecks_existing_annotations(desk):
+    convert(desk)
+    desk.approve("story", 2, "approver")
+    before = fields(desk)
+    desk.save("story", 2, "editor", before, "경제", "#지역")
+    assert desk.notes("story", 3)["conversion"]["revision"] == 3
+    assert fields(desk) == before and desk.ws.metadata("story", 2).category == "사회"
+    with pytest.raises(DeskError):
+        desk.send("story", 3, "approver")
+    desk.approve("story", 3, "approver")
+    assert restart(desk).send("story", 3, "approver").simulated
+    assert desk.cms.drafts()[0]["payload"]["body"] == before["body"]
+
+
 def test_recalculation_failure_blocks_workspace_and_upload(desk, monkeypatch):
     from van_article_publishing_system.verification import conversions
     convert(desk)

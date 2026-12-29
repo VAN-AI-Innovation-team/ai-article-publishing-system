@@ -9,7 +9,7 @@ from typing import Mapping, Protocol
 
 from van_article_publishing_system.editorial.review_query import EditorialError, utc_now
 from van_article_publishing_system.editorial.workspace import Workspace
-from van_article_publishing_system.publishing.metadata import section_for
+from van_article_publishing_system.publishing.mock_metadata import MockMetadataMap
 
 
 class UploadError(RuntimeError):
@@ -52,10 +52,12 @@ class MockDraftTransport:
 
 class DraftUploader:
     def __init__(self, workspace: Workspace, transport: DraftTransport,
-                 category_mapping: Mapping[str, int]):
+                 category_mapping: Mapping[str, int] | MockMetadataMap):
         self.workspace = workspace
         self.transport = transport
-        self.mapping = dict(category_mapping)
+        # The original internal contract supports tags but has no reviewed image format.
+        self.mapping = (category_mapping if isinstance(category_mapping, MockMetadataMap)
+                        else MockMetadataMap(dict(category_mapping), tags=True, thumbnail=False))
         with closing(workspace.connect()) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS draft_receipts (
@@ -77,18 +79,12 @@ class DraftUploader:
                     or article.approved_revision != expected_revision):
                 raise UploadError("Current revision must be approved")
             try:
-                evidence = ws.reviewed_evidence(article)
+                mapped = self.mapping.project(ws.metadata(article_id, expected_revision))
+                evidence = ws.reviewed_evidence(article, mapped=mapped)
             except EditorialError as exc:
                 raise UploadError("Current revision requires editorial review") from exc
             if evidence.status != "normal":
                 raise UploadError("Current revision requires complete, normal verification")
-            metadata = ws.metadata(article_id, expected_revision)
-            if metadata is None:
-                raise UploadError("Current revision requires editorial metadata")
-            try:
-                section = section_for(metadata, self.mapping)
-            except EditorialError as exc:
-                raise UploadError("Category mapping required") from exc
             if not all(isinstance(v, str) and v.strip() for v in
                        (article.title, article.lead, article.body, article.summary)):
                 raise UploadError("All draft text fields are required")
@@ -97,12 +93,8 @@ class DraftUploader:
             # The lead is not assumed to be the CMS subtitle.
             payload = {
                 "title": article.title, "lead": article.lead, "body": article.body,
-                "summary": article.summary, "sectionId": section,
-                "tags": list(metadata.tags), "status": "draft", "origin": "auto",
-                "thumbnail": metadata.thumbnail.url if metadata.thumbnail else None,
-                # Internal traceability, not confirmed external CMS fields.
+                "summary": article.summary, **mapped, "status": "draft", "origin": "auto",
                 "sources": [asdict(source) for source in evidence.sources],
-                "thumbnail_evidence": asdict(metadata.thumbnail) if metadata.thumbnail else None,
             }
             key = hashlib.sha256(json.dumps([article_id, expected_revision]).encode()).hexdigest()
             digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
