@@ -60,6 +60,18 @@ _PARTICLE = re.compile(
     r"이다|다|이며|이고|입니다|였다|이었다|이다가|이라고|라고|인|짜리)(?![가-힣])")
 
 
+def annotated_number_units(text: str) -> dict[int, str]:
+    """Units outside the ordinary figure dictionary, keyed by numeric offset."""
+    result = {}
+    for match in _TOKEN.finditer(text):
+        unit = match["unit"] or match["prefix"] or match["suffix"]
+        if match["unit"] or unit in CURRENCIES:
+            for group in ("low", "high", "amount", "value"):
+                if match[group]:
+                    result[match.start(group)] = unit
+    return result
+
+
 def unverified_annotation(text: str, sources: list[str]) -> bool:
     """The ordinary checker cannot distinguish some ISO currencies and imperial units.
 

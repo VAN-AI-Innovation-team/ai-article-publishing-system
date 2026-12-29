@@ -355,6 +355,8 @@ def _source(v: dict) -> str:
         address = e(item.original_url) or "알 수 없음"
     posted = (f'{e(item.published_at)}<br>한국시간 {when(item.published_at)}' if item.published_at
               else "알 수 없음")
+    if not item.published_at and item.published_raw:
+        posted += f'<br>원문 표기 {e(item.published_raw)} · 게시 시각과 시간대를 확인하세요.'
     return f"""<dl class="source"><dt>출처</dt><dd>{e(item.source_name) or "알 수 없음"}</dd>
 <dt>게시</dt><dd>{posted}<br>사건일과 발언일은 원문에서 확인하세요.</dd><dt>주소</dt><dd class="url">{address}</dd></dl>
 <h3>{e(item.title)}</h3><div class="text">{paragraphs(item.body_text)}</div>"""

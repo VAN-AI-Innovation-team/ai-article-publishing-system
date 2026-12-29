@@ -13,7 +13,7 @@ import difflib
 import re
 
 from .config import Lexicon
-from .conversions import unverified_annotation
+from .conversions import CITIES, annotated_number_units, unverified_annotation
 from .entities import organisations, people, same_person, without_legal_form
 from .extract import (
     HANGUL, JOSA, OBJECT, SUBJECT, TARGET, Token, figures, is_korean, quotes, sentences, squash,
@@ -95,7 +95,7 @@ class _Checker:
         self.figures = figures(raw)
         self.quotes = [q for q in quotes(raw) if q.value == ("double",)]
         self.source_sentences = [raw[a:b] for a, b in sentences(raw)]
-        self.body_sentences = [document.body[a:b] for a, b in sentences(document.body)]
+        self.body_ranges = sentences(document.body)
 
     # -- one sentence ----------------------------------------------------------
 
@@ -128,14 +128,15 @@ class _Checker:
 
         if REFERS_BACK.match(claim.text) and not self._follows_context(index, claim):
             add("context_lost", "needs_review",
-                "앞 문장을 가리키는 표현으로 시작하지만 원문의 앞 문장이 바로 앞에 없습니다.")
+                "앞 문장을 가리키는 표현입니다. 바로 앞 문장과 연결된 원문에서 지시 대상을 확인하세요.")
 
         texts = [s.text for s in cited]
         variants = texts + [n for t in texts if (n := self.names.normalize(t)[0]) != t]
         if squash(claim.text) in map(squash, variants):
             return found  # repeats the cited sentence, up to spacing and standard names
 
-        foreign = is_korean(claim.text) and bool(texts) and not is_korean(" ".join(texts))
+        korean = is_korean(claim.text)
+        foreign = korean and bool(texts) and not is_korean(" ".join(texts))
         cited_text = "\n".join(variants)
         if unverified_annotation(claim.text, texts):
             add("unverified_annotation", "needs_review",
@@ -143,17 +144,26 @@ class _Checker:
         self._figures(claim, cited_text, add)
         self._names(claim, cited_text, foreign, add)
         self._quotes(index, claim, cited_text, foreign, add)
-        if foreign:
+        if _capacity_stated_as_output(cited_text, claim.text):
+            add("capacity_as_output", "needs_review",
+                "원문의 생산 능력을 실제 생산량으로 단정했는지 확인하세요.", evidence=" / ".join(texts))
+        # An extra Korean citation must not hide a translated source. Keep
+        # the ordinary wording and single-source checks for mixed evidence.
+        translated = [t for t in texts if korean and not is_korean(t) and re.search("[a-zA-Z]", t)]
+        if foreign or translated:
+            # Require a preceding subject cue, not an adjective like "reported losses".
+            if (all(re.search(r"\w\s+(?:said|says|reported|announced|claimed)\b", t, re.I) for t in texts)
+                    and not re.search(r"밝혔|말했|전했|보도했|발표했|주장했|설명했|따르면|다고 했다", claim.text)):
+                add("attribution_unclear", "needs_review",
+                    "발언·보도 주체를 사건의 행위자로 바꾸거나 출처를 생략했는지 확인하세요.",
+                    evidence=" / ".join(texts))
             uncertain = re.compile(r"\b(?:may|might|could|plan(?:s|ned|ning)?|estimat\w*|consider\w*|propos\w*)\b", re.I)
             if uncertain.search(" ".join(texts)) and re.search(r"확정|확실|결정했다|완료했다", claim.text):
                 add("certainty_changed", "needs_review",
                     "원문의 가능성·계획을 확정된 사실로 바꾸지 않았는지 확인하세요.", evidence=" / ".join(texts))
-            if _capacity_stated_as_output(cited_text, claim.text):
-                add("capacity_as_output", "needs_review",
-                    "원문의 생산 능력을 실제 생산량으로 단정했는지 확인하세요.", evidence=" / ".join(texts))
             add("cross_language", "needs_review",
                 "원문과 언어가 달라 문장 의미를 자동으로 대조할 수 없습니다.", evidence=" ".join(texts))
-        elif texts:
+        if texts and not foreign:
             self._wording(claim, variants, add)
             if len(texts) > 1:
                 self._single_source(claim, texts, add)
@@ -162,23 +172,44 @@ class _Checker:
     def _follows_context(self, index: int, claim: Claim) -> bool:
         flow = [c for c in self.draft.claims[:index]
                 if c.field == claim.field or (claim.field == "body" and c.field == "lead")]
-        first = next((s.text for s in claim.spans if s.text in self.body_sentences), None)
-        if not flow or first is None:
+        if not flow or len(claim.spans) != 1 or len(flow[-1].spans) != 1:
             return False
-        at = self.body_sentences.index(first)
-        return at > 0 and any(s.text == self.body_sentences[at - 1] for s in flow[-1].spans)
+        current, previous = claim.spans[0], flow[-1].spans[0]
+        if not all(s.part == "body" and s.valid_for(self.document) for s in (current, previous)):
+            return False
+        # Repeated sentences at different offsets can refer to different people.
+        return any(before == (previous.start, previous.end) and after == (current.start, current.end)
+                   for before, after in zip(self.body_ranges, self.body_ranges[1:]))
 
     # -- numbers, dates, times -----------------------------------------------------
 
     def _figures(self, claim: Claim, cited: str, add) -> None:
         source = figures(cited)
+        source_units = annotated_number_units(cited)
+        draft_units = annotated_number_units(claim.text)
         for token in figures(claim.text):
             severity, code, message, match = _compare_figure(token, source)
+            # The annotation checker detects additions. Also catch a retained
+            # number stripped of its original ISO currency or distance unit.
+            if severity == "normal" and token.kind == "number" and not token.value[1]:
+                units = {source_units.get(s.start) for s in source if s.kind == "number" and s.value == token.value}
+                if draft_units.get(token.start) not in units:
+                    add("unit_unclear", "needs_review", "수치에 붙은 통화나 단위가 근거와 다릅니다.",
+                        token, evidence=cited)
+            if severity == "normal" and token.kind in ("date", "time"):
+                equivalents = [s for s in source if s.kind == token.kind
+                               and _RULES[token.kind](token.value, s.value) == _OK]
+                bounds = {_bound(cited, s) for s in equivalents}
+                if _bound(claim.text, token) not in bounds:
+                    add("schedule_bound_changed", "needs_review",
+                        "시작·종료 시점 또는 기한을 나타내는 표현이 다릅니다.", token, evidence=cited)
+                if token.kind == "time" and _zone(claim.text, token) not in {_zone(cited, s) for s in equivalents}:
+                    add("time_zone_changed", "needs_review",
+                        "시각 앞의 지역·시간대가 근거와 다릅니다.", token, evidence=cited)
             if token.kind == "date" and severity == "normal":
                 # Same numbers alone don't establish what happened on which day.
                 role = _date_role(claim.text, token)
-                roles = {_date_role(cited, s) for s in source
-                         if s.kind == "date" and _compare_date(token.value, s.value) == _OK}
+                roles = {_date_role(cited, s) for s in equivalents}
                 if role and role not in roles and roles - {None}:
                     add("date_role_changed", "needs_review",
                         "사건 일정과 발언·발표 날짜가 바뀌었는지 원문에서 확인하세요.", token, evidence=cited)
@@ -418,7 +449,7 @@ class _Checker:
         if ("확정" in text and "확정" not in best
                 and any(h in best for h in ("계획", "추정", "검토", "예정", "가능성"))):
             add("certainty_changed", "needs_review", "원문의 유보된 내용을 확정으로 바꿨습니다.", evidence=best)
-        if dropped := [h for h in self.lexicon.hedges if h in best and h not in text]:
+        if dropped := [h for h in self.lexicon.hedges if _has_hedge(best, h) and not _has_hedge(text, h)]:
             add("hedge_dropped", "needs_review",
                 "근거 문장의 유보 표현이 빠졌습니다: " + ", ".join(dropped), evidence=best)
 
@@ -458,6 +489,13 @@ class _Checker:
 
 
 # --- helpers ---------------------------------------------------------------------------
+
+
+def _has_hedge(text: str, hedge: str) -> bool:
+    # The boundary in "일 + 부터" neither supplies nor removes the scope word "일부".
+    if hedge == "일부":
+        return bool(re.search(r"일부(?!터|턴)", text))
+    return hedge in text
 
 
 def _is_subject(josa: str) -> bool:
@@ -529,15 +567,47 @@ def _compare_number(a: tuple, b: tuple):
     return None
 
 
+def _quantities(text: str):
+    """Limit predicate matching to the clause before the next figure."""
+    tokens = figures(text)
+    for i, token in enumerate(tokens):
+        if token.kind == "number":
+            end = tokens[i + 1].start if i + 1 < len(tokens) else len(text)
+            suffix = re.split(r"[,;.!?\n]", text[token.end:end], maxsplit=1)[0]
+            yield token, suffix
+
+
+_CAN_PRODUCE = re.compile(r"\b(?:can|is able to)\s+(?:make|produce|manufacture)\s*$", re.I)
+_CAPACITY = re.compile(r"(?:생산|제조)\s*(?:할\s*수|해\s*낼\s*수|가능|능력)|만들\s*수")
+_OUTPUT = re.compile(r"(?:생산|제조)\s*(?:한다|하며|하고|했|해(?!\s*낼\s*수)|중|$)|만든다|만들었다|만들고")
+
+
 def _capacity_stated_as_output(cited: str, text: str) -> bool:
-    """Match an explicit capacity figure, not an unrelated count or the type of product."""
-    pattern = r"\bcan\s+(?:make|produce|manufacture)\s+(?:up to\s+)?(\d+(?:,\d{3})*)(?!\d|\.\d)"
-    for match in re.finditer(pattern, cited, re.I):
-        quantity = match[1].replace(",", "")
-        if re.search(rf"(?<![\d.]){quantity}(?![\d.])[^.!?\n]{{0,24}}"
-                     r"(?:(?:생산|제조)(?:한다|하며|하고|해|했다|했으며)|만든다|만들었다)", text.replace(",", "")):
+    """Compare normalized quantities, including Korean multipliers and decimal values."""
+    capacities = [t.value for t, tail in _quantities(cited)
+                  if _CAN_PRODUCE.search(cited[:t.start]) or _CAPACITY.search(tail)]
+    if not capacities:
+        return False
+    for token, tail in _quantities(text):
+        value, unit, _ = token.value
+        if not any(value == n and (not unit or not u or unit == u) for n, u, _ in capacities):
+            continue
+        if _OUTPUT.search(tail) or re.search(r"(?:생산|제조)량[은이]\s*(?:하루\s*)?$", text[:token.start]):
             return True
     return False
+
+
+def _bound(text: str, token: Token) -> str:
+    match = re.match(r"\s*(부터|까지)", text[token.end:])
+    return match[1] if match else ""
+
+
+_LOCAL_ZONE = re.compile(rf"(?<!\w)({'|'.join(CITIES)}|UTC(?:[+-]\d\d:\d\d)?)\s*(?:현지\s*)?(?:시간|시각)?\s*$")
+
+
+def _zone(text: str, token: Token) -> str:
+    match = _LOCAL_ZONE.search(text[:token.start])
+    return match[1] if match else ""
 
 
 def _date_role(text: str, token: Token) -> str | None:
