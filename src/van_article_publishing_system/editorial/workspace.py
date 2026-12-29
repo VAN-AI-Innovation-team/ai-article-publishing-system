@@ -190,22 +190,28 @@ class Workspace:
                              (article_id, revision)).fetchone()
         if row is None:
             return None
-        data = json.loads(row[0])
-        thumbnail = Thumbnail(**data["thumbnail"]) if data["thumbnail"] else None
-        return Metadata(data["category"], tuple(data["tags"]), thumbnail)
+        try:
+            data = json.loads(row[0])
+            if data.get("thumbnail") is not None:
+                data["thumbnail"] = Thumbnail(**data["thumbnail"])
+            return Metadata(**data)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise EditorialError("저장된 분류·태그·썸네일 형식을 확인할 수 없습니다. 다시 입력하세요.") from exc
 
     def pending(self) -> tuple:
         with self.lock:
             articles = (self.review.get(article_id) for article_id in self.ids())
             return tuple(a for a in articles if a.status in OPEN)
 
-    def reviewed_evidence(self, article) -> Evidence:
+    def reviewed_evidence(self, article, *, mapped: dict | None = None) -> Evidence:
         """Apply the same decision policy to approval and the last step before transport."""
         evidence = self.evidence(article.id, article.revision)
         if self.review_policy:
             state = self.review_policy(article, evidence)
             if not state.eligible or state.evidence.status != "normal":
                 raise EditorialError("Unresolved selection or verification")
+            if mapped is not None and mapped != state.mapped:
+                raise EditorialError("Unapproved metadata mapping")
             return state.evidence
         if self.requires_policy:
             raise EditorialError("Open this database through the editor desk")
@@ -223,7 +229,7 @@ class Workspace:
                 "article": article, "sources": evidence.sources,
                 "facts": evidence.facts, "verification_status": evidence.status,
                 "fact_statuses": tuple(f.effective_status for f in evidence.facts),
-                "metadata": self.metadata(article_id, article.revision),
+                "metadata": state.metadata if state else self.metadata(article_id, article.revision),
                 "history": self.review.history(article_id),
             }
 

@@ -64,18 +64,19 @@ with TemporaryDirectory() as directory:
   These checks validate structure and reported statuses, not the truth of claims.
 - Evidence and metadata are bound to one article revision. Editing article text
   invalidates the approval and requires evidence/metadata for the new revision.
-  Set them before approval. They are frozen after approval; this reference does not
-  implement a metadata-only revision change.
+  Set them before approval. The local editor desk starts a new revision for a
+  metadata-only edit after approval. Its approval token also covers the normalized
+  metadata, rights confirmation and projected mock fields.
 - For safety the draft gate also requires complete normal verification. A human
   approval with unresolved verification does not override this gate. Any override
   and sensitive-article rules need explicit policy agreement with editorial staff.
-- Category mapping is explicitly supplied by the CMS owner; no production IDs are
-  assumed. Tags strip one leading hash, de-duplicate case-insensitively, enforce a
+- Only synthetic category mappings are available. Tags strip one leading hash, de-duplicate case-insensitively, enforce a
   provisional max of 20 and reject invalid separators. Thumbnail URL, caption,
-  credit, alt and rights note are separate. The adapter must not assume a photo
-  license from a URL or generate a credit/caption.
+  credit, alt, image source and rights note are separate. An image needs explicit
+  rights confirmation in the desk. A URL alone never confirms usage rights.
 - The draft payload is internal: title, lead, body, summary, sectionId, tags,
-  origin, draft status, thumbnail, source and thumbnail evidence. It is NOT an
+  origin, draft status, optional thumbnail (URL, caption, credit, alt) and article
+  sources. Image provenance and review notes stay local. It is NOT an
   external CMS API schema. Do not assume lead equals subtitle or that a CMS
   accepts a summary or source field. An agreed adapter must safely render body
   text as HTML, map only supported fields and retain unmapped evidence locally.

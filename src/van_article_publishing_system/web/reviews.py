@@ -8,9 +8,10 @@ import hashlib
 import json
 from secrets import token_hex
 
-from van_article_publishing_system.editorial.review_query import Evidence, utc_now
+from van_article_publishing_system.editorial.review_query import EditorialError, Evidence, utc_now
 from van_article_publishing_system.generation.adapter import document_from_item
 from van_article_publishing_system.processing.candidates import NewsEvidence
+from van_article_publishing_system.publishing.metadata import Metadata
 from van_article_publishing_system.verification import conversions
 from van_article_publishing_system.verification.expressions import check_expressions
 from van_article_publishing_system.verification.models import FIELDS, Claim, Draft, Span
@@ -45,11 +46,15 @@ class ReviewState:
     token: str
     scope: str
     current: bool
+    metadata: Metadata | None
+    mapped: dict
+    metadata_problem: str
     conversion_problem: str = ""
 
     @property
     def eligible(self):
-        return self.current and not self.conversion_problem and self.candidate["decision"] == "candidate"
+        return (self.current and not self.conversion_problem and not self.metadata_problem
+                and self.candidate["decision"] == "candidate")
 
 
 class ReviewLog:
@@ -91,7 +96,7 @@ class ReviewLog:
                        (article.id, article.revision, state.scope, action, actor, utc_now(),
                         reason.strip(), json.dumps(data)))
 
-    def state(self, article, evidence, item, notes, report, pipeline, pending) -> ReviewState:
+    def state(self, article, evidence, item, notes, report, pipeline, pending, mapping) -> ReviewState:
         history = self.history(article.id)
         key = selection_key(pipeline, item) if item and hasattr(pipeline, "selection_facts") else None
         fields = {f: getattr(article, f) for f in FIELDS}
@@ -99,7 +104,15 @@ class ReviewLog:
         evidence_key = digest(asdict(evidence), fields, raw)
         scope = digest(article.id, article.revision, key, report.get("check_id"), evidence_key)
         policy = pipeline.settings.review_policy() if hasattr(pipeline, "settings") else None
-        token = digest(scope, pending, policy, history)
+        metadata, mapped, metadata_problem = None, {}, ""
+        try:
+            metadata = self.ws.metadata(article.id, article.revision)
+            mapped = mapping.project(metadata)
+        except EditorialError as exc:
+            metadata_problem = str(exc)
+        # A same-revision edit invalidates stale forms, but not the text's source spans.
+        token = digest(scope, pending, policy, history, asdict(metadata) if metadata else None,
+                       mapped, metadata_problem)
         current = bool(key and not pending and item.full_text_collected and report.get("check_id")
                        and policy and report.get("review_policy") == policy
                        and report.get("source_key") == source_key(item)
@@ -132,14 +145,15 @@ class ReviewLog:
                 bound = db.execute("SELECT token FROM conversion_approvals WHERE article_id=? AND revision=?",
                                    (article.id, article.revision)).fetchone()
             if not bound or bound[0] != token:
-                problem = "현재 대조 근거에 대한 최종 승인이 없습니다. 승인을 취소하고 다시 검수하세요."
+                problem = "현재 대조 근거와 메타데이터에 대한 최종 승인이 없습니다. 승인을 취소하고 다시 검수하세요."
         if current and not problem:
             # Selection changes start a fresh round of checks for each occurrence.
             confirmed = {(h["data"]["index"], h["data"].get("problem_index")) for h in history
                          if h["action"] in ("translation", "warning") and h["actor"] and h["reason"].strip()
                          and h["scope"] == scope and (not selection or h["id"] > selection["id"])}
             evidence = apply_confirmations(item, report, evidence, confirmed)
-        return ReviewState(evidence, candidate, report, history, token, scope, current, problem)
+        return ReviewState(evidence, candidate, report, history, token, scope, current,
+                           metadata, mapped, metadata_problem, problem)
 
 
 def check_rendered_expressions(base, rendered, settings):

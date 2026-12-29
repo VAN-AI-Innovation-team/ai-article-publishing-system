@@ -64,14 +64,14 @@ class SQLiteReviewService(ReviewService):
                 del self._articles[article_id]
 
     def reopen(self, article_id: str, actor: str, reason: str) -> Article:
-        """Withdraw an approval without changing the text, for example when the source changed.
+        """Reopen a decision without changing the text, e.g. after a metadata edit.
 
         The new revision has no evidence, so it cannot be sent until it is checked again.
         """
         with self._lock:
             before = self.get(article_id)
-            if before.status != "approved":
-                raise ReviewError("Only an approved article can be reopened")
+            if before.status not in ("approved", "rejected"):
+                raise ReviewError("Only a decided article can be reopened")
             after = replace(before, status="editing", revision=before.revision + 1, approved_revision=None)
             return self._record(before, after, "reopen", actor, reason)
 

@@ -1,15 +1,18 @@
 """Scripted walk through the running demo over real HTTP on 127.0.0.1."""
 import http.client
+import json
 import re
 import shutil
 import threading
 import time
+from contextlib import closing
 from dataclasses import replace
 from urllib.parse import urlencode
 
 import pytest
 
 from van_article_publishing_system.collection.handoff import CollectedItem
+from van_article_publishing_system.publishing.draft_upload import UploadError
 from van_article_publishing_system.web import pipeline as chain
 from van_article_publishing_system.web.desk import EditorDesk
 from van_article_publishing_system.web.pipeline import Checked, Collected, DraftPackage, build_pipeline
@@ -151,6 +154,140 @@ def test_clean_article_reaches_the_mock_cms(server, web):
     assert "모의 CMS에 초안으로 들어감" in web.get("/history")
     assert "연결 안 됨" in web.get("/metrics") and "자료 없음" in web.get("/metrics")
     assert web.post("/save", **fields(server, key, title="새 제목"))[0] == 422
+
+
+IMAGE_FORM = {
+    "thumbnail_url": "https://image.invalid/library", "thumbnail_caption": "도서관 <야경>",
+    "thumbnail_credit": "가상 사진부", "thumbnail_alt": "열람실 창문",
+    "thumbnail_source": "내부 사진 자료실", "thumbnail_license_note": "합성 허가서 <메모>",
+}
+
+
+def test_image_review_reapproval_restart_and_retry(server, web, tmp_path):
+    desk = server.desk
+    key = find(desk, LIBRARY)
+    path = f"/article?id={key}"
+    html = web.get(path)
+    assert "분류 누락" in html and "미확정" in html and "썸네일 없음" in html
+    for name in IMAGE_FORM:
+        assert f'name="{name}"' in html
+    stale = fields(server, key, **IMAGE_FORM)
+    assert web.post("/save", **stale, thumbnail_confirmed_by="forged")[0] == 303
+    assert web.post("/save", **stale)[0] == 409
+    assert select_article(server, web, key)[0] == 303
+    web.role("approver")
+    data = fields(server, key, **IMAGE_FORM)
+    html = web.get(path)
+    assert "사용 권리 미확인" in html and "합성 허가서 &lt;메모&gt;" in html and "<img" not in html
+    assert web.post("/approve", **data)[0] == 422
+    assert web.request("POST", "/thumbnail-rights", {**data, "action": "confirm"})[0] == 403
+    assert web.post("/thumbnail-rights", **{**data, "thumbnail_alt": "미저장"}, action="confirm")[0] == 422
+    assert web.post("/thumbnail-rights", **data, action="confirm")[0] == 303
+    assert web.post("/approve", **data)[0] == 409
+    data = fields(server, key, **IMAGE_FORM)
+    assert web.post("/approve", **{**data, "thumbnail_license_note": "미저장"})[0] == 422
+    assert web.post("/approve", **data)[0] == 303
+    assert "데모 승인자" in web.get(path) and "권리 확인 취소" not in web.get(path)
+    assert web.post("/thumbnail-rights", **data, action="withdraw")[0] == 422
+
+    changed = {**IMAGE_FORM, "thumbnail_alt": "가상 도서관 창문", "category": "경제",
+               "tags": "#지역, NEWS, news, 지역"}
+    assert web.post("/save", **fields(server, key, **changed))[0] == 303
+    v = desk.view(key)
+    assert v["article"].revision == 2 and v["article"].approved_revision is None
+    assert v["metadata"].tags == ("지역", "NEWS") and not v["metadata"].thumbnail.confirmed_by
+    assert "열람실 창문" in web.get(f"/evidence?id={key}&revision=1")
+    assert web.post("/send", id=key, revision=1)[0] == 409
+    assert send(server, web, key) == 422
+    assert select_article(server, web, key)[0] == 303
+    assert web.post("/approve", **fields(server, key, **changed))[0] == 422
+    assert web.post("/thumbnail-rights", **fields(server, key, **changed), action="confirm")[0] == 303
+    assert web.post("/approve", **fields(server, key, **changed))[0] == 303
+
+    server.desk = open_desk(tmp_path)
+    assert server.desk.view(key)["can_send"]
+    assert web.post("/cms-mode", mode="no_response")[0] == 303
+    assert send(server, web, key) == 422
+    server.desk = open_desk(tmp_path)
+    assert send(server, web, key) == 422
+    assert web.post("/save", **fields(server, key, **changed))[0] == 422
+    draft, = server.desk.cms.drafts()
+    assert web.post("/reconcile", id=key, revision=2, found="yes", cms_id=draft["cms_article_id"])[0] == 303
+    assert send(server, web, key) == 303 and len(server.desk.cms.drafts()) == 1
+    payload = draft["payload"]
+    assert payload["tags"] == ["지역", "NEWS"] and payload["sectionId"] == 9001
+    assert payload["sources"][0]["name"] == "가상 해오름시청"
+    assert payload["thumbnail"] == {k: changed["thumbnail_" + k] for k in ("url", "caption", "credit", "alt")}
+    cms = web.get("/cms")
+    assert "도서관 &lt;야경&gt;" in cms and "가상 도서관 창문" in cms and "<img" not in cms
+    for private in ("내부 사진 자료실", "합성 허가서", "confirmed_by", "license_note", "thumbnail_evidence"):
+        assert private not in str(payload) and private not in cms
+
+
+def test_invalid_or_changed_image_never_inherits_confirmation(server, web):
+    desk, key = server.desk, find(server.desk, LIBRARY)
+    for bad in ({"category": "없는 분류"}, {"tags": "하나,,둘"}, {"thumbnail_url": "data:,bad"},
+                {"thumbnail_source": ""}, {"thumbnail_license_note": ""}, {"thumbnail_alt": "  "}):
+        data = fields(server, key, **{**IMAGE_FORM, **bad})
+        status, page = web.post("/save", **data)
+        assert status == 422 and "도서관 &lt;야경&gt;" in page
+        assert desk.view(key)["metadata"] is None
+    assert web.post("/save", **fields(server, key, **IMAGE_FORM))[0] == 303
+    for action in ("confirm", "withdraw", "confirm"):
+        assert web.post("/thumbnail-rights", **fields(server, key, **IMAGE_FORM), action=action)[0] == 303
+        assert bool(desk.view(key)["metadata"].thumbnail.confirmed_by) == (action == "confirm")
+    assert web.post("/save", **fields(server, key))[0] == 422  # incomplete form cannot silently remove it
+    changed = {**IMAGE_FORM, "thumbnail_url": "https://image.invalid/other"}
+    assert web.post("/save", **fields(server, key, **changed))[0] == 303
+    assert not desk.view(key)["metadata"].thumbnail.confirmed_by
+    assert web.post("/save", **fields(server, key, **dict.fromkeys(IMAGE_FORM, "")))[0] == 303
+    assert not desk.view(key)["metadata"].thumbnail
+    approve(server, web, key)
+    assert send(server, web, key) == 303
+    assert "thumbnail" not in desk.cms.drafts()[0]["payload"]
+
+
+def test_saved_metadata_and_mapping_are_bound_to_approval(server, web):
+    desk, key = server.desk, find(server.desk, LIBRARY)
+    approve(server, web, key)
+    original = desk.uploader.mapping
+    for mapping in (replace(original, tags=False), replace(original, sections={"사회": 100}),
+                    replace(original, sections={})):
+        desk.uploader.mapping = mapping
+        assert not desk.view(key)["can_send"]
+        with pytest.raises(UploadError):
+            desk.uploader.upload(key, 1, actor="chief", role="approver")
+    desk.uploader.mapping = original
+    old_image = {k.removeprefix("thumbnail_"): v for k, v in IMAGE_FORM.items() if k != "thumbnail_source"}
+    for data in ({"category": "경제", "tags": ["생활"]}, {"category": "사회", "tags": ["지역"]},
+                 {"category": "사회", "tags": "broken"}, {"category": "사회", "thumbnail": old_image}):
+        with closing(desk.ws.connect()) as db, db:
+            db.execute("UPDATE editorial_metadata SET data=? WHERE article_id=?", (json.dumps(data), key))
+        assert send(server, web, key) == 422
+        with pytest.raises(UploadError):
+            desk.uploader.upload(key, 1, actor="chief", role="approver")
+    assert "사용 권리 미확인" in web.get(f"/article?id={key}")
+    assert not desk.cms.drafts() and desk.uploader.receipt(key) is None
+
+
+def test_legacy_receipt_stays_recorded_without_showing_image_evidence(server, web, tmp_path):
+    desk, key = server.desk, find(server.desk, LIBRARY)
+    approve(server, web, key)
+    assert send(server, web, key) == 303
+    original, = desk.cms.drafts()
+    legacy = {**original["payload"], "thumbnail": IMAGE_FORM["thumbnail_url"],
+              "thumbnail_evidence": {"license_note": "예전 내부 기록"}}
+    with closing(desk.ws.connect()) as db, db:
+        db.execute("UPDATE mock_cms_drafts SET payload=?", (json.dumps(legacy),))
+        db.execute("UPDATE conversion_approvals SET token='legacy'")
+    server.desk = open_desk(tmp_path)
+    assert server.desk.view(key)["state"] == "sent"
+    assert send(server, web, key) == 422
+    assert server.desk.cms.drafts() == [original]
+    html = web.get("/cms")
+    assert original["cms_article_id"] in html and "예전 내부 기록" not in html
+    with closing(server.desk.ws.connect()) as db:
+        assert json.loads(db.execute("SELECT payload FROM mock_cms_drafts").fetchone()[0]) == legacy
 
 
 def test_selective_conversions_from_the_review_page_to_draft(server, web):
@@ -722,9 +859,7 @@ def test_review_forms_use_current_evidence_and_never_expose_notes(server, web):
 
 def test_old_approved_draft_needs_new_review_before_sending(tmp_path, site):
     """Pre-policy desk data had display notes, no span codes or review decisions."""
-    import json
     import sqlite3
-    from contextlib import closing
     from dataclasses import asdict
     from issue11_editorial_review.editorial_review.service import Article
     from van_article_publishing_system.editorial.persistent_review import SQLiteReviewService
