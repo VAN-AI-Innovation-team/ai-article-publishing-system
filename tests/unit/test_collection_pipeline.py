@@ -132,7 +132,8 @@ class ScheduleTests(PipelineTestCase):
         self.site.routes.update({
             "/feed.xml": feed(entry(1), entry(2)), "/news/1": article("본문 하나"), "/news/2": article("본문 둘")})
         config = self.config(
-            make_source(), settings={"s1": SourceSettings(fulltext=FullTextRules(allowed=True))})
+            make_source(), settings={"s1": SourceSettings(
+                fulltext=FullTextRules(allowed=True, min_feed_body_chars=1))})
         real = CollectionStore.save_fulltext
         with mock.patch.object(
             CollectionStore, "save_fulltext", side_effect=[None, KeyboardInterrupt], autospec=False,
@@ -269,6 +270,7 @@ class FailureTests(PipelineTestCase):
 
 class FullTextTests(PipelineTestCase):
     def settings(self, **rules: object) -> dict[str, SourceSettings]:
+        rules.setdefault("min_feed_body_chars", 1)  # preserve the original test fixture policy
         return {"s1": SourceSettings(fulltext=FullTextRules(allowed=True, **rules))}  # type: ignore[arg-type]
 
     def test_page_is_requested_only_when_the_feed_body_is_not_enough(self) -> None:
@@ -424,6 +426,11 @@ class ConfigTests(unittest.TestCase):
         config = load_collection_config(ROOT / "config" / "collection.yaml")
         self.assertEqual(config.registry.eligible_sources, ())
         self.assertIsNone(config.stories)
+
+    def test_no_implicit_minimum_when_omitted_or_null(self) -> None:
+        for fields in ({}, {"min_feed_body_chars": None}):
+            cfg = self.load(sources={"EX-WIRE": {"fulltext": {"allowed": True, **fields}}})
+            self.assertIsNone(cfg.sources["EX-WIRE"].fulltext.min_feed_body_chars)
 
 
 class CommandLineTests(unittest.TestCase):

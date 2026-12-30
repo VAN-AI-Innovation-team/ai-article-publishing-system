@@ -33,6 +33,11 @@ class ListingRules:
     next_page: str | None = None
     max_pages: int = 1
 
+    def accepts_article(self, access: SourceAccess, url: str) -> bool:
+        return _permitted(access, url) and (
+            not self.link_pattern or re.search(self.link_pattern, url) is not None
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ListingResult:
@@ -52,6 +57,8 @@ def collect_listing(
 ) -> ListingResult:
     """Read the listing pages of one source, up to ``max_pages`` in total."""
 
+    if not access.source.eligible_for_collection or access.source.collection_method != "listing":
+        raise CollectionError(ErrorKind.NOT_ELIGIBLE, "Source is not enabled for listing collection.")
     items: dict[str, FeedItem] = {}
     ignored = 0
     queue = list(rules.urls)
@@ -62,6 +69,8 @@ def collect_listing(
             continue
         visited.add(url)
         try:
+            if not _permitted(access, url):
+                raise CollectionError(ErrorKind.HOST_NOT_ALLOWED, "Listing URL is not allowed.")
             response = fetch(url)
             found, skipped, next_url = parse_listing(
                 access, rules, response, naive_offset=naive_offset
@@ -103,10 +112,7 @@ def parse_listing(
     for row in rows:
         link = _first(row, rules.link)
         url = _absolute(response.url, link)
-        if url is None or not _permitted(access, url):
-            ignored += 1
-            continue
-        if rules.link_pattern and not re.search(rules.link_pattern, url):
+        if url is None or not rules.accepts_article(access, url):
             ignored += 1
             continue
         title = _first(row, rules.title) if rules.title else link
@@ -158,7 +164,8 @@ def _absolute(base: str, link: Element | None) -> str | None:
 def _permitted(access: SourceAccess, url: str) -> bool:
     try:
         parts = urlsplit(url)
-        return parts.scheme in {"http", "https"} and access.allows(parts)
+        return (parts.scheme in {"http", "https"} and parts.username is None
+                and parts.password is None and access.allows(parts))
     except ValueError:
         return False
 
@@ -176,4 +183,4 @@ def _published(row: Element, rules: ListingRules, naive_offset: timezone | None)
         parsed = parse_published(value, naive_offset=naive_offset, date_format=date_format)
         if parsed is not None:
             return parsed.isoformat()
-    return text or None
+    return text or element.attrs.get("datetime") or None

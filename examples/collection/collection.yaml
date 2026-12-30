@@ -10,6 +10,9 @@ retry:
   backoff_seconds: 0
 
 sources:
+  EX-WIRE:
+    fulltext:
+      min_feed_body_chars: 1  # 가상 피드에만 기존 예시 동작 유지
   EX-TIMES:
     fulltext:
       allowed: true

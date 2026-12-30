@@ -33,11 +33,18 @@ class FullTextRules:
     """Per-source settings. ``allowed`` must be switched on explicitly."""
 
     allowed: bool = False
-    # A feed body shorter than this is not enough. 1 means any feed body is enough.
-    min_feed_body_chars: int = 1
+    # Without an editorial rule, keep RSS text but defer both decisions.
+    min_feed_body_chars: int | None = None
     min_page_body_chars: int = 1
     container: str | None = None
     exclude: str | None = None
+
+    def sufficient_feed_body(self, body: str, summary: str) -> bool:
+        return (
+            self.min_feed_body_chars is not None
+            and len(body) >= self.min_feed_body_chars
+            and not _repeats(body, summary)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +56,7 @@ class ExtractedPage:
 
 
 def extract_article(
-    response: HttpResponse, rules: FullTextRules, *, summary: str = ""
+    response: HttpResponse, rules: FullTextRules, *, summary: str = "", partial_body: str = ""
 ) -> ExtractedPage:
     """Return the article text and metadata, or raise a classified ``CollectionError``."""
 
@@ -64,7 +71,8 @@ def extract_article(
     }:
         raise CollectionError(ErrorKind.PAYWALLED, "The page is marked as not free to read.")
 
-    body = _page_body(root, rules)
+    excluded = set(root.select(rules.exclude)) if rules.exclude else set()
+    body = _page_body(root, rules, excluded)
     if not body and rules.container is None:
         value = linked.get("articleBody")
         body = parse_html(value).text() if isinstance(value, str) else ""
@@ -75,19 +83,42 @@ def extract_article(
             ErrorKind.EXTRACTION_FAILED,
             f"Extracted text has {len(body)} characters, below the configured minimum.",
         )
-    if summary and _squash(body) in _squash(summary):
+    if _repeats(body, summary) or _repeats(body, partial_body):
         raise CollectionError(
-            ErrorKind.EXTRACTION_FAILED, "The page only repeats the feed summary."
+            ErrorKind.EXTRACTION_FAILED, "The page only repeats the summary or partial feed text."
         )
+    headline, published = _article_metadata(root, excluded)
     return ExtractedPage(
         body=body,
-        title=_string(linked.get("headline")) or _meta(root, "og:title"),
-        published=_string(linked.get("datePublished")) or _meta(root, "article:published_time"),
+        title=_string(linked.get("headline")) or _meta(root, "og:title") or headline,
+        published=_string(linked.get("datePublished")) or _meta(root, "article:published_time") or published,
         author=_author(linked.get("author")) or _meta(root, "author"),
     )
 
 
-def _page_body(root: Element, rules: FullTextRules) -> str:
+def _article_metadata(root: Element, excluded: set[Element]) -> tuple[str, str]:
+    """Use a single visible article heading and explicitly marked publication time."""
+
+    articles = root.select("article")
+    if len(articles) != 1:
+        return "", ""
+
+    def visible(node: Element | None) -> bool:
+        while node is not None:
+            if node in excluded or _hidden(node) or node.tag in {"nav", "aside", "footer"}:
+                return False
+            node = node.parent
+        return True
+
+    headings = [h for h in articles[0].select("h1") if visible(h)]
+    times = [t for t in articles[0].select("time[itemprop=datePublished]") if visible(t)]
+    return (
+        _string(headings[0].text(lambda e: e in excluded or _hidden(e))) if len(headings) == 1 else "",
+        _string(times[0].attrs.get("datetime")) if len(times) == 1 else "",
+    )
+
+
+def _page_body(root: Element, rules: FullTextRules, excluded: set[Element]) -> str:
     # A container named by config or markup is the article even if its class
     # names look like noise, for example "article-body has-share".
     named = True
@@ -100,16 +131,23 @@ def _page_body(root: Element, rules: FullTextRules) -> str:
             containers = _outermost(root.select("article"))
             if len(containers) != 1:  # none, or a page of article cards
                 return ""
-    excluded = {id(element) for element in root.select(rules.exclude)} if rules.exclude else set()
-
-    trusted = {id(element) for element in containers} if named else set()
+    trusted = set(containers) if named else set()
 
     def skip(element: Element) -> bool:
-        if id(element) in excluded or _is_unseen(element):
+        if element in excluded or _is_unseen(element):
             return True
-        return id(element) not in trusted and _has_noise_name(element)
+        return element not in trusted and _has_noise_name(element)
 
-    return "\n\n".join(text for text in (item.text(skip) for item in containers) if text)
+    def visible_text(item: Element) -> str:
+        # text() starts at the chosen element, so check its ancestors here.
+        parent = item.parent
+        while parent is not None:
+            if parent in excluded or _is_unseen(parent):
+                return ""
+            parent = parent.parent
+        return item.text(skip)
+
+    return "\n\n".join(text for text in (visible_text(item) for item in containers) if text)
 
 
 def _outermost(elements: list[Element]) -> list[Element]:
@@ -125,16 +163,17 @@ def _outermost(elements: list[Element]) -> list[Element]:
 
 
 def _is_unseen(element: Element) -> bool:
-    if element.tag in _SKIPPED_TAGS:
-        return True
-    # Text a reader cannot see must not reach later AI steps.
-    if (
-        "hidden" in element.attrs
+    return (element.tag in _SKIPPED_TAGS or _hidden(element)
+            or (element.tag == "time" and element.attrs.get("itemprop") == "datePublished"))
+
+
+def _hidden(element: Element) -> bool:
+    return bool(
+        element.tag in {"template", "noscript"}
+        or "hidden" in element.attrs
         or element.attrs.get("aria-hidden", "").lower() == "true"
         or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", element.attrs.get("style", ""), re.I)
-    ):
-        return True
-    return False
+    )
 
 
 def _has_noise_name(element: Element) -> bool:
@@ -181,5 +220,5 @@ def _string(value: object) -> str:
     return re.sub(r"\s+", " ", value).strip()[:500] if isinstance(value, str) else ""
 
 
-def _squash(value: str) -> str:
-    return re.sub(r"\s+", "", value)
+def _repeats(body: str, excerpt: str) -> bool:
+    return bool(excerpt) and re.sub(r"\s+", "", body) in re.sub(r"\s+", "", excerpt)
