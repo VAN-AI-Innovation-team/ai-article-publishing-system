@@ -122,12 +122,12 @@ class NormalizationResult:
         return self.item is not None and not self.errors
 
 
-def normalize_feed_item(item: FeedItem) -> NormalizationResult:
+def normalize_feed_item(item: FeedItem, *, require_title: bool = True) -> NormalizationResult:
     """Convert one raw RSS item into the common article format.
 
     Required fields:
     - source_id
-    - title
+    - title (only the collection queue may defer it until page extraction)
     - link
 
     Optional fields are represented as empty strings.
@@ -145,7 +145,7 @@ def normalize_feed_item(item: FeedItem) -> NormalizationResult:
     if not source_id:
         errors.append("Missing required field: source_id.")
 
-    if not title:
+    if require_title and not title:
         errors.append("Missing required field: title.")
 
     if not original_url:

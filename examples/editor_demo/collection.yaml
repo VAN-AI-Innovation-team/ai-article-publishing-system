@@ -11,6 +11,9 @@ retry:
   backoff_seconds: 0
 
 sources:
+  DEMO-WIRE:
+    fulltext:
+      min_feed_body_chars: 1  # 가상 피드에만 기존 예시 동작 유지
   DEMO-CITY:
     naive_utc_offset: "+09:00"
     fulltext:
@@ -24,6 +27,7 @@ sources:
   DEMO-DAILY:
     fulltext:
       allowed: true
+      min_feed_body_chars: 1  # 가상 피드에만 기존 예시 동작 유지
       container: "div.article-body"
 
 stories:

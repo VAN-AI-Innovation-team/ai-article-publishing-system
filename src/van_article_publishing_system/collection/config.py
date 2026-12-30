@@ -46,6 +46,13 @@ class SourceSettings:
     fulltext: FullTextRules = FullTextRules()
     listing: ListingRules | None = None
 
+    def can_fetch_page(self, source: Source) -> bool:
+        if not self.fulltext.allowed or not source.eligible_for_collection:
+            return False
+        if source.collection_method == "listing":
+            return self.listing is not None
+        return source.collection_method == "rss" and self.fulltext.min_feed_body_chars is not None
+
 
 @dataclass(frozen=True, slots=True)
 class CollectionConfig:
@@ -187,7 +194,10 @@ def _fulltext(value: Any, where: str) -> FullTextRules:
     _known(data, where, set(FullTextRules.__slots__))
     return FullTextRules(
         allowed=_flag(data, "allowed", where, False),
-        min_feed_body_chars=_number(data, "min_feed_body_chars", where, 1, int, 1),
+        min_feed_body_chars=(
+            _number(data, "min_feed_body_chars", where, None, int, 1)
+            if data.get("min_feed_body_chars") is not None else None
+        ),
         min_page_body_chars=_number(data, "min_page_body_chars", where, 1, int, 1),
         container=_selector(data, "container", where),
         exclude=_selector(data, "exclude", where),
