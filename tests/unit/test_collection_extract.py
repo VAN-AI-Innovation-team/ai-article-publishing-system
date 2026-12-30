@@ -42,6 +42,20 @@ class FullTextTests(unittest.TestCase):
         self.assertEqual(extract_article(page(html), rules).body, "본문")
         self.assertEqual(self.failure(html, replace(rules, container="div.gone")), ErrorKind.EXTRACTION_FAILED)
 
+    def test_named_container_with_noise_like_class(self) -> None:
+        html = '<div class="c has-share"><p>본문</p><div class="share">공유</div><p hidden>숨김</p></div>'
+        rules = FullTextRules(allowed=True, container="div.c")
+        self.assertEqual(extract_article(page(html), rules).body, "본문")
+        marked = '<div itemprop="articleBody" class="ad-enabled"><p>본문</p></div>'
+        self.assertEqual(extract_article(page(marked), FullTextRules(allowed=True)).body, "본문")
+        hidden = '<div class="c" hidden><p>숨김</p></div>'
+        self.assertEqual(self.failure(hidden, rules), ErrorKind.EXTRACTION_FAILED)
+
+    def test_https_schema_false_is_paywalled(self) -> None:
+        html = """<script type="application/ld+json">{"@type": "NewsArticle",
+          "isAccessibleForFree": "https://schema.org/False"}</script><article><p>맛보기</p></article>"""
+        self.assertEqual(self.failure(html), ErrorKind.PAYWALLED)
+
     def test_json_ld_and_metadata(self) -> None:
         html = """<meta property="article:published_time" content="2026-12-21T01:00:00Z">
           <script type="application/ld+json">{"@graph": [{"@type": "NewsArticle",

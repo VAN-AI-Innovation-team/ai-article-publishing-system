@@ -59,7 +59,9 @@ def extract_article(
         )
     root = parse_html(decode_html(response.body, response.charset))
     linked = _linked_article(root)
-    if str(linked.get("isAccessibleForFree", "")).strip().lower() in {"false", "http://schema.org/false"}:
+    if str(linked.get("isAccessibleForFree", "")).strip().lower() in {
+        "false", "http://schema.org/false", "https://schema.org/false"
+    }:
         raise CollectionError(ErrorKind.PAYWALLED, "The page is marked as not free to read.")
 
     body = _page_body(root, rules)
@@ -86,18 +88,26 @@ def extract_article(
 
 
 def _page_body(root: Element, rules: FullTextRules) -> str:
+    # A container named by config or markup is the article even if its class
+    # names look like noise, for example "article-body has-share".
+    named = True
     if rules.container is not None:
         containers = _outermost(root.select(rules.container))
     else:
         containers = _outermost(root.select("[itemprop=articleBody]"))
         if not containers:
+            named = False
             containers = _outermost(root.select("article"))
             if len(containers) != 1:  # none, or a page of article cards
                 return ""
     excluded = {id(element) for element in root.select(rules.exclude)} if rules.exclude else set()
 
+    trusted = {id(element) for element in containers} if named else set()
+
     def skip(element: Element) -> bool:
-        return id(element) in excluded or _is_noise(element)
+        if id(element) in excluded or _is_unseen(element):
+            return True
+        return id(element) not in trusted and _has_noise_name(element)
 
     return "\n\n".join(text for text in (item.text(skip) for item in containers) if text)
 
@@ -114,7 +124,7 @@ def _outermost(elements: list[Element]) -> list[Element]:
     return result
 
 
-def _is_noise(element: Element) -> bool:
+def _is_unseen(element: Element) -> bool:
     if element.tag in _SKIPPED_TAGS:
         return True
     # Text a reader cannot see must not reach later AI steps.
@@ -124,6 +134,10 @@ def _is_noise(element: Element) -> bool:
         or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", element.attrs.get("style", ""), re.I)
     ):
         return True
+    return False
+
+
+def _has_noise_name(element: Element) -> bool:
     names = f"{element.attrs.get('class', '')} {element.attrs.get('id', '')}".lower()
     return not _NOISE_WORDS.isdisjoint(re.split(r"[^a-z0-9]+", names))
 
