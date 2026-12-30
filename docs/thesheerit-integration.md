@@ -1,12 +1,15 @@
 # The Sheerit 연동 (#27, #12, #13)
 
-**지금 상태: 실제 연동은 없습니다.** 승인된 기사를 초안으로 넘기는 접점과 모의 CMS까지만 있습니다.
-The Sheerit의 API 주소, 인증 방식, 필드 이름은 확인된 것이 없어 이 문서와 코드 어디에도 추측해 적지 않았습니다.
+**데모는 계속 모의 CMS만 씁니다.** 선택적으로 구성할 수 있는 초안 전송 클라이언트는 합성 규격과 메모리 대역으로 검증했습니다. The Sheerit 주소, 인증, 실제 필드·분류와 테스트 계정은 확정되지 않았습니다. 운영 설정이나 외부 연결은 없습니다.
+
+[2차 기획안](https://docs.google.com/document/d/1Xdo8xr283y2C2MpX_YWjrMzmNWIgJgpSHS22tXRFewE/edit)의 자동 발행 구상과 별개로 [현재 작업 흐름](workflow.md#5-cms-초안-전달과-운영)과 [#12](https://github.com/VAN-AI-Innovation-team/ai-article-publishing-system/issues/12)는 편집자가 승인한 **초안**까지 다룹니다.
+[#13](https://github.com/VAN-AI-Innovation-team/ai-article-publishing-system/issues/13)에서 #52·#53으로 반영한 메타데이터 저장·검수와 승인 무효화는 그대로 사용합니다.
+[#27](https://github.com/VAN-AI-Innovation-team/ai-article-publishing-system/issues/27)은 REST 연동 방향과 Newsdesk 작업 범위를 제시합니다. 실제 요청·응답 형식과 권한 계약은 여전히 필요합니다.
 
 ## 우리 쪽 접점
 
-실제 연동은 `publishing/draft_upload.py`의 `DraftTransport`를 구현한 클래스 하나를 만들어
-`DraftUploader`에 넘기면 됩니다. 데모에서는 `web/desk.py`의 `StoredMockCms`가 이 자리에 있습니다.
+`publishing/draft_upload.py`의 `DraftUploader`가 현재 승인본, 대조 결과, 권한 및 전송 기록을 검사합니다.
+데모에서는 `web/desk.py`의 `StoredMockCms`가 아래 전송 인터페이스를 구현합니다.
 
 ```python
 class DraftTransport(Protocol):
@@ -26,6 +29,22 @@ class DraftTransport(Protocol):
 
 실패하면 자동으로 다시 보내지 않습니다. 사람이 CMS를 확인하고 `DraftUploader.reconcile`로 결과를 남겨야
 다음으로 넘어갑니다.
+
+### 별도 클라이언트의 지원 범위
+
+아래는 이 저장소에서 지원하는 형식입니다. 상대 시스템이 실제로 이 형식을 지원하는지 확인한 뒤에만 적용할 수 있습니다.
+
+1. `publishing/draft_contract.py`의 `DraftContract`에 합의된 설정을 명시합니다. `confirmed_draft_only=True`는 서버와 계정이 초안 생성만 허용한다고 운영 담당자가 확인했다는 뜻입니다. 클라이언트가 서버의 실제 권한을 검증할 수는 없습니다. 설정 누락을 데모 값으로 채우지 않습니다.
+2. `fields`는 내부 이름을 JSON 키로 바꾸는 허용 목록입니다. 제목·일반 텍스트 본문·분류·초안 상태가 필요합니다. 리드와 요약은 매핑한 경우만 보냅니다. `sources`는 별도 `source_fields`에 지정한 매체명·공개 URL·게시 시각만 배열로 보냅니다. 수집 원문, 근거 문장과 검수 메모는 매핑할 수 없습니다. 기사 본문 자체는 승인된 텍스트이므로 인용 범위는 승인 전에 확인해야 합니다.
+3. `categories`는 편집자가 선택한 이름을 외부 코드로 직접 변환합니다. 태그는 문자열 배열이며 `tag_limits`로 개수와 길이를 정합니다. 등록 태그만 허용하면 `allowed_tags`도 지정합니다. 이미지는 권리 확인 후 URL·설명·크레디트·대체 문구 네 항목을 각각 지정한 키에 담습니다. 쿼리가 붙은 이미지·출처 URL은 보낼 수 없습니다. `required`에 넣은 내부 항목이 없거나 선택한 태그·이미지를 수용할 수 없으면 전송 예약과 인증값 조회 전에 차단합니다.
+4. `publishing/http_draft.py`의 `HttpDraftUploader(workspace, contract, credential)`를 기존 검수용 Workspace와 함께 별도로 구성합니다. 데모 버튼에 연결하지 않습니다. `upload(article_id, revision, actor=..., role="approver")`가 승인 및 버전 검사를 통과한 뒤에만 인증 헤더 전체 값을 반환하는 함수 `credential`을 호출합니다. 설정에는 인증 및 중복 방지 헤더 **이름**만 넣습니다. 데모 역할은 실제 인증을 대체할 수 없습니다.
+5. 클라이언트는 HTTPS로 JSON POST 한 번만 보냅니다. `timeout`은 소켓 작업당 초 단위 제한입니다. 리디렉션과 자동 재시도는 없습니다. 요청과 응답 상태가 모두 문자 그대로 `draft`인 계약만 지원합니다. 성공은 HTTP 200/201, 64 KiB 이하 JSON, 명시한 응답 키의 초안 상태와 식별자(영숫자·밑줄·하이픈, 1~200자)가 모두 필요합니다. 확실히 생성되지 않는다고 합의한 400·401·403·422만 `rejected_statuses`에 지정할 수 있습니다. 다른 오류, 시간 초과, 유실·비정상 응답은 결과 불명으로 기록합니다.
+
+**재확인**에는 기존 `receipt(article_id)`의 버전과 중복 방지 키를 사용합니다. 승인자가 원래 대상에서 해당 요청을 확인하고 같은 클라이언트의 `reconcile(article_id, revision, actor=..., role="approver", existing=...)`에 찾은 `DraftReceipt(cms_id, simulated=False)`를 넘깁니다. 요청이 끝나고 미생성이 확실할 때만 `existing=None`으로 풀고 같은 키와 내용으로 다시 요청할 수 있습니다. 조회 수단이 없으면 보류합니다. 자동 조회 경로나 404 의미를 가정하지 않습니다.
+
+기존 SQLite 영수증에 대상 구분용 `target` 열을 추가합니다. 이전 기록의 기본값은 빈 문자열입니다. 외부 전송은 주소와 헤더 이름·응답 키에서 계산한 해시로 구분하므로 모의 CMS에서 해제할 수 없습니다. 전송 대상이나 변환 결과가 달라지면 재시도가 차단됩니다. 이전 버전이 이미 전송됐거나 결과가 미결이면 외부로 새 버전을 보내지 않습니다. 여러 프로세스에서의 동시 처리와 실제 중복 방지 기간은 별도 협의가 필요합니다.
+
+**오프라인 검증**은 프로젝트 설치 후 `python -m pytest -q tests/unit/test_http_draft.py`로 실행합니다. 이 파일의 설정은 합성 예시입니다. 소켓을 메모리 대역으로 바꾸고 HTTP 직렬화와 응답 해석, 데모 승인 연결, 재시작 후 중복 차단을 확인합니다. TLS 연결, 상대 서버의 인증·권한과 Newsdesk 화면은 검증 대상에서 제외됩니다.
 
 ### 모의 초안에 넘기는 값
 
@@ -93,7 +112,7 @@ class DraftTransport(Protocol):
 
 ## 답을 받은 뒤 할 일
 
-1. `DraftTransport`를 구현하고 테스트 서버로만 확인합니다.
+1. 확인된 계약이 위 지원 범위에 맞는지 대조합니다. HTML·이미지 ID·다른 인증 방식·별도 상태값 등이 필요하면 먼저 변환기와 전송부를 확장하고 대역으로 검증합니다. 실제 연결은 별도 승인된 테스트 환경에서만 확인합니다.
 2. 모의 대응표와 분리해 확인된 분류 코드와 허용 필드만 실제 어댑터에 설정합니다.
 3. 실제 로그인과 권한, 여러 사람이 함께 쓰는 저장소를 먼저 갖춥니다. 데모의 역할 버튼과 로컬 SQLite로는 운영할 수 없습니다.
 4. Newsdesk 화면 추가와 실제 발행은 The Sheerit 저장소에서 할 일이며 이 저장소에는 없습니다.

@@ -9,6 +9,7 @@ from typing import Mapping, Protocol
 
 from van_article_publishing_system.editorial.review_query import EditorialError, utc_now
 from van_article_publishing_system.editorial.workspace import Workspace
+from van_article_publishing_system.publishing.draft_contract import ContractError, DraftContract
 from van_article_publishing_system.publishing.mock_metadata import MockMetadataMap
 
 
@@ -52,12 +53,17 @@ class MockDraftTransport:
 
 class DraftUploader:
     def __init__(self, workspace: Workspace, transport: DraftTransport,
-                 category_mapping: Mapping[str, int] | MockMetadataMap):
+                 category_mapping: Mapping[str, int] | MockMetadataMap | DraftContract):
         self.workspace = workspace
-        self.transport = transport
-        # The original internal contract supports tags but has no reviewed image format.
-        self.mapping = (category_mapping if isinstance(category_mapping, MockMetadataMap)
-                        else MockMetadataMap(dict(category_mapping), tags=True, thumbnail=False))
+        self._transport = transport
+        self._contract = None
+        if isinstance(category_mapping, DraftContract):
+            self._contract = category_mapping
+            self.mapping = None
+        else:
+            # The original internal contract supports tags but has no reviewed image format.
+            self.mapping = (category_mapping if isinstance(category_mapping, MockMetadataMap)
+                            else MockMetadataMap(dict(category_mapping), tags=True, thumbnail=False))
         with closing(workspace.connect()) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS draft_receipts (
@@ -65,21 +71,30 @@ class DraftUploader:
                     idempotency_key TEXT NOT NULL UNIQUE, payload_hash TEXT NOT NULL,
                     state TEXT NOT NULL, cms_article_id TEXT, simulated INTEGER,
                     attempted_at TEXT NOT NULL, finished_at TEXT, error_type TEXT,
+                    target TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(article_id, revision)
                 )
             """)
+            if "target" not in {r["name"] for r in db.execute("PRAGMA table_info(draft_receipts)")}:
+                db.execute("ALTER TABLE draft_receipts ADD COLUMN target TEXT NOT NULL DEFAULT ''")
 
     def upload(self, article_id: str, expected_revision: int, *, actor: str, role: str):
         ws = self.workspace
         with ws.lock:
-            if not actor or role != "approver":
+            if not isinstance(actor, str) or not actor.strip() or role != "approver":
                 raise UploadError("Approver permission required")
             article = ws.review.get(article_id)
-            if (article.revision != expected_revision or article.status != "approved"
+            if (type(expected_revision) is not int or article.revision != expected_revision
+                    or article.status != "approved"
                     or article.approved_revision != expected_revision):
                 raise UploadError("Current revision must be approved")
             try:
-                mapped = self.mapping.project(ws.metadata(article_id, expected_revision))
+                metadata = ws.metadata(article_id, expected_revision)
+                if metadata is None:
+                    raise UploadError("Approved metadata required")
+                # The desk policy independently rechecks its approval token (including
+                # the local map). External projections never need a demo section ID.
+                mapped = self.mapping.project(metadata) if self.mapping else None
                 evidence = ws.reviewed_evidence(article, mapped=mapped)
             except EditorialError as exc:
                 raise UploadError("Current revision requires editorial review") from exc
@@ -88,25 +103,34 @@ class DraftUploader:
             if not all(isinstance(v, str) and v.strip() for v in
                        (article.title, article.lead, article.body, article.summary)):
                 raise UploadError("All draft text fields are required")
-            # Internal contract only. An authorized CMS adapter must map these fields
-            # (and safely render plain text to HTML) using an agreed external schema.
-            # The lead is not assumed to be the CMS subtitle.
             payload = {
                 "title": article.title, "lead": article.lead, "body": article.body,
-                "summary": article.summary, **mapped, "status": "draft", "origin": "auto",
+                "summary": article.summary, **(mapped or {}), "status": "draft", "origin": "auto",
                 "sources": [asdict(source) for source in evidence.sources],
             }
+            target = self._contract.target if self._contract else ""
+            try:
+                request = self._contract.project(payload, metadata) if self._contract else payload
+            except ContractError as exc:
+                raise UploadError(str(exc)) from None
             key = hashlib.sha256(json.dumps([article_id, expected_revision]).encode()).hexdigest()
-            digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+            # Keep the original digest for existing mock receipts. For an external
+            # attempt bind both the reviewed internal data and the exact projection.
+            data = [payload, request] if self._contract else payload
+            digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
             # Reserve before calling the transport. A crash/ambiguous response leaves
             # the reservation blocked; it must be reconciled, never blindly resent.
             with closing(ws.connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
+                if target and db.execute("""SELECT 1 FROM draft_receipts
+                        WHERE article_id=? AND revision<>? AND state<>'released'""",
+                        (article_id, expected_revision)).fetchone():
+                    raise UploadError("Prior revision requires CMS review before a new draft")
                 previous = db.execute(
                     "SELECT * FROM draft_receipts WHERE article_id=? AND revision=?",
                     (article_id, expected_revision)).fetchone()
                 if previous:
-                    if previous["payload_hash"] != digest:
+                    if previous["target"] != target or previous["payload_hash"] != digest:
                         raise UploadError("Approved payload differs from recorded attempt")
                     if previous["state"] == "succeeded":
                         return DraftReceipt(previous["cms_article_id"], simulated=bool(previous["simulated"]))
@@ -118,13 +142,13 @@ class DraftUploader:
                         (utc_now(), article_id, expected_revision))
                 else:
                     db.execute("""INSERT INTO draft_receipts
-                        (article_id, revision, idempotency_key, payload_hash, state, attempted_at)
-                        VALUES (?, ?, ?, ?, 'reserved', ?)""",
-                        (article_id, expected_revision, key, digest, utc_now()))
+                        (article_id, revision, idempotency_key, payload_hash, state, attempted_at, target)
+                        VALUES (?, ?, ?, ?, 'reserved', ?, ?)""",
+                        (article_id, expected_revision, key, digest, utc_now(), target))
             ref = f"revision:{expected_revision}"
             ws.audit.record(article_id, "upload_attempt", actor_id=actor, outcome="pending", evidence_ref=ref)
             try:
-                reply = self.transport.create_draft(payload, idempotency_key=key)
+                reply = self._transport.create_draft(request, idempotency_key=key)
                 if (not isinstance(reply, DraftReceipt) or reply.status != "draft"
                         or not isinstance(reply.cms_article_id, str)
                         or not reply.cms_article_id.strip() or len(reply.cms_article_id) > 200
@@ -168,7 +192,7 @@ class DraftUploader:
         """
         ws = self.workspace
         with ws.lock:
-            if not actor or role != "approver":
+            if not isinstance(actor, str) or not actor.strip() or role != "approver":
                 raise UploadError("Approver permission required")
             if existing is not None and (
                     not isinstance(existing.cms_article_id, str)
@@ -177,10 +201,15 @@ class DraftUploader:
                 raise UploadError("CMS draft identifier required")
             with closing(ws.connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                row = db.execute("SELECT state FROM draft_receipts WHERE article_id=? AND revision=?",
+                row = db.execute("SELECT state, target FROM draft_receipts WHERE article_id=? AND revision=?",
                                  (article_id, revision)).fetchone()
                 if row is None or row["state"] not in ("failed", "uncertain", "reserved"):
                     raise UploadError("No unresolved attempt to reconcile")
+                if row["target"] != (self._contract.target if self._contract else ""):
+                    raise UploadError("Reconcile with the original draft destination")
+                if self._contract and existing is not None and (
+                        existing.simulated is not False or not self._contract.valid_id(existing.cms_article_id)):
+                    raise UploadError("Confirmed CMS draft identifier required")
                 if existing is None:
                     db.execute("""UPDATE draft_receipts SET state='released', finished_at=?
                         WHERE article_id=? AND revision=?""", (utc_now(), article_id, revision))
