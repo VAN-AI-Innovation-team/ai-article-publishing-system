@@ -2,7 +2,8 @@
 
 Scope: #10, #12, #13, #14, #15; existing #11 is injected without changing its
 implementation. This is Python integration logic, not a deployed CMS integration or
-editorial UI. It does not send any network requests.
+editorial UI. The mock example below sends no network requests. The separate
+[opt-in HTTPS draft client](thesheerit-integration.md) has no production configuration.
 
 | Issue | Reference implementation |
 | --- | --- |
@@ -114,5 +115,5 @@ with TemporaryDirectory() as directory:
   field/section mapping, image handling, idempotency and read-only analytics
   access. Existing web editor actions are not assumed to be public integration
   APIs. No private CMS implementation is included.
-- Editorial review screen, real CMS transport, alert dispatcher and real
-  traffic connector remain separate deployment/integration work.
+- The optional HTTPS client is tested with synthetic fixtures. The actual CMS
+  contract, test server, Newsdesk changes and live traffic integration remain open.
