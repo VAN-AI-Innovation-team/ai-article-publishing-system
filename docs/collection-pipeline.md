@@ -46,7 +46,7 @@ uv pip install -e ".[dev]"
 
 ## 출처를 켤 때
 
-`config/sources.yaml`에서 승인과 이용 조건을 확인한 뒤 `collection_method`, `priority`, `poll_interval_seconds`, `active`, `usage_terms_confirmed`를 채웁니다. 수집 방법의 세부 설정은 `config/collection.yaml`의 `sources`에 출처 ID로 추가합니다.
+`config/sources.yaml`에서 승인과 이용 조건을 확인한 뒤 `approved`, `collection_method`, `priority`, `poll_interval_seconds`, `active`, `usage_terms_confirmed`를 채웁니다. 수집 방법의 세부 설정은 `config/collection.yaml`의 `sources`에 출처 ID로 추가합니다. 아래 수치는 설정 형식을 보여 주는 예입니다. 실제 대상과 본문 충분 기준은 편집·운영 담당자가 출처별로 확정합니다.
 
 ```yaml
 sources:
@@ -64,12 +64,15 @@ sources:
 
 - 등록부의 `url`과 `feed_url`, 목록 주소의 호스트는 자동으로 허용됩니다. 그 밖의 호스트는 `allowed_hosts`에 정확한 이름으로 적어야 합니다.
 - `container`가 없으면 `itemprop="articleBody"`, 하나뿐인 `<article>`, JSON-LD `articleBody` 순으로 찾습니다. 본문 위치가 분명하지 않으면 추측하지 않고 `extraction_failed`로 남깁니다.
-- `min_feed_body_chars`의 기본값 1은 피드에 본문이 조금이라도 있으면 충분하다고 보는 기존 #3의 동작입니다. 실제 기준은 편집·운영 담당자가 정해야 합니다. 값을 바꾸면 새로 들어오거나 내용이 바뀐 항목부터 적용됩니다.
+- RSS의 `min_feed_body_chars`를 생략하거나 `null`로 두면 본문과 요약을 보관하되 피드 본문을 전문으로 표시하지 않습니다. `allowed: true`여도 원문 요청과 대기 중인 재시도를 보류합니다. 종전의 자동 기본값은 없어졌습니다. 가상 출처의 예시값을 운영 설정에 그대로 옮기지 마세요.
+- 기준을 명시하면 같은 항목을 다시 발견해도 현재 기준으로 판정합니다. 요약을 반복하는 내용은 길이와 무관하게 불충분합니다. 본문이 부족하고 원문 수집을 허용한 경우에만 요청합니다. 원문도 요약이나 짧은 피드 본문만 반복하면 `extraction_failed`로 기록합니다.
+- RSS/목록에 있는 제목·작성자·게시 시각이 우선입니다. 빈 값만 원문의 JSON-LD와 메타 태그로 보완합니다. 단일 기사에서 명확한 `h1`과 `time[itemprop=datePublished]`의 `datetime`도 사용합니다. 보완 필드는 `items.filled_from_page`에 기록합니다. 제목 없는 RSS는 본문 수집이 필요한 경우에만 제목 보완을 시도하며 제목이 확인되기 전에는 다음 단계에 전달하지 않습니다. 독립 RSS 정규화의 필수 필드는 그대로입니다.
+- 제목·게시 시각·원문 주소나 피드 본문이 정정되면 이전 본문을 이력에 보존합니다. 정정된 기사의 원문 요청이 실패해도 이전 전문을 새 전문으로 표시하지 않습니다. 중복 횟수와 변경 이력은 `duplicates()`, `revisions(item_id)`에서 확인할 수 있습니다.
 - 모르는 설정 이름이나 범위를 벗어난 값은 오류로 처리합니다.
 
 ### RSS가 없는 출처
 
-등록부의 `collection_method`를 `listing`으로 두고 목록 규칙을 적습니다.
+RSS/API 제공 여부와 허용 범위를 먼저 확인합니다. 목록 수집이 승인된 경우에만 등록부의 `collection_method`를 `listing`으로 두고 목록 규칙을 적습니다. 목록에는 피드 본문이 없으므로 `min_feed_body_chars`가 필요하지 않습니다. 기사 페이지는 별도로 `fulltext.allowed`가 켜져 있어야 요청하며, 재시도할 때도 현재 링크 규칙을 다시 확인합니다.
 
 ```yaml
     listing:
@@ -86,7 +89,7 @@ sources:
 
 선택자는 `태그`, `.class`, `#id`, `[속성]`, `[속성=값]`, 공백(하위 요소), 쉼표(또는)를 지원합니다. 자바스크립트로 그려지는 목록은 읽지 못합니다. 행이 하나도 맞지 않거나 쓸 수 있는 링크가 없으면 `structure_changed`로 기록합니다.
 
-날짜만 있고 시각이 없으면 `published_at`은 비워 두고 원래 글자를 `published_raw`에 남깁니다. 시간대를 알 수 없는 시각도 마찬가지입니다.
+날짜나 시각 일부만 있거나 시간대를 알 수 없으면 `published_at`은 비워 두고 글자나 `datetime` 속성값을 `published_raw`에 남깁니다. `structure_changed`가 반복되면 승인된 예시 HTML로 행·제목·링크 선택자와 주소 패턴을 확인하세요. `timeout`과 `access_denied`는 요청 실패이므로 아래 오류 기록과 이용 조건을 확인하세요.
 
 ## 요청 전 확인
 

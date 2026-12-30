@@ -29,10 +29,10 @@ ITEM = CollectedItem("i", "s", "가상", "https://original.test/story", "2026-01
 ])
 def test_invalid_or_mixed_approval_is_rejected(tmp_path, key, value):
     for file in RULES.glob("*.yaml"):
-        data = yaml.safe_load(file.read_text())
+        data = yaml.safe_load(file.read_text(encoding="utf-8"))
         if file.stem == "names":
             data["approval"][key] = value
-        (tmp_path / file.name).write_text(yaml.safe_dump(data))
+        (tmp_path / file.name).write_text(yaml.safe_dump(data), encoding="utf-8")
     with pytest.raises(ValueError):
         load_settings(review_rules=tmp_path)
 
@@ -171,7 +171,7 @@ def test_changed_rule_even_with_same_version_invalidates_approval(tmp_path):
         confirm(desk, *args)
     desk.approve("i", 1, "approver")
     for file in RULES.glob("*.yaml"):
-        (tmp_path / file.name).write_text(file.read_text().replace("폭탄", "발표"))
+        (tmp_path / file.name).write_text(file.read_text(encoding="utf-8").replace("폭탄", "발표"), encoding="utf-8")
     desk = start(tmp_path, rules=tmp_path)
     assert not desk.view("i")["can_send"]
     with pytest.raises(UploadError):
@@ -246,10 +246,10 @@ def test_local_policy_validation_and_quoted_spacing(tmp_path):
     from van_article_publishing_system.verification.expressions import load_expressions
 
     path = tmp_path / "expressions.yaml"
-    rules = (RULES / path.name).read_text()
+    rules = (RULES / path.name).read_text(encoding="utf-8")
     for bad in (rules.replace("severity: error", "severity: needs_review"),
                 rules + "confirmed: false\n", rules.replace("id: E2", "id: E1")):
-        path.write_text(bad)
+        path.write_text(bad, encoding="utf-8")
         with pytest.raises(ValueError):
             load_expressions(path)
     source = '가상단은 “가상단은   가상단”이라고 말했다.'
@@ -259,7 +259,7 @@ def test_local_policy_validation_and_quoted_spacing(tmp_path):
 
 def test_cannot_add_a_new_banned_phrase_in_a_conversion(tmp_path):
     for file in RULES.glob("*.yaml"):
-        (tmp_path / file.name).write_text(file.read_text().replace("text: 폭탄", "text: 약"))
+        (tmp_path / file.name).write_text(file.read_text(encoding="utf-8").replace("text: 폭탄", "text: 약"), encoding="utf-8")
     desk = start(tmp_path, replace(ITEM, body_text="가상단은 경기를 연다. 코스는 10.0마일이다."), tmp_path)
     v = desk.view("i")
     choice, = v["choices"]

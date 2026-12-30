@@ -24,6 +24,7 @@ from ..processing.story_candidates import (
 )
 from ..sources.registry import Source
 from .errors import CollectionError, loggable_url
+from .fulltext import FullTextRules
 from .handoff import CollectedItem
 
 SCHEMA_VERSION = 2
@@ -304,6 +305,7 @@ class CollectionStore:
     def save_item(
         self, run_id: int, source: Source, item: NormalizedFeedItem, *,
         published: datetime | None, body_is_full: bool, fetch_page: bool, now: datetime,
+        feed_rules: FullTextRules | None = None,
     ) -> str:
         """Store one item and return ``new``, ``updated`` or ``duplicate``.
 
@@ -314,7 +316,8 @@ class CollectionStore:
         url = canonical_url(item.original_url)
         key = f"guid:{item.guid}" if item.guid else f"url:{url}"
         incoming_hash = _digest(
-            item.title, item.original_url, _iso(published) or "", item.author, item.summary, item.body
+            item.title, item.original_url, _iso(published) or item.published_at,
+            item.author, item.summary, item.body
         )
         existing = self._find(item, key, url)
         if existing is None:
@@ -335,33 +338,59 @@ class CollectionStore:
             return "new"
 
         item_id = existing["item_id"]
-        if existing["incoming_hash"] == incoming_hash:
+        duplicate = existing["incoming_hash"] == incoming_hash
+        status = existing["fulltext_status"]
+        title = item.title or existing["title"]
+        changed_article = (
+            existing["title"] != title or url != existing["canonical_url"]
+            or (published is not None and _iso(published) != existing["published_at"])
+        )
+        feed_body = item.body
+        if not feed_body and not changed_article and existing["body_origin"] == "feed":
+            # Some feeds stop providing content after the first appearance.
+            feed_body = existing["body"]
+            body_is_full = (
+                feed_rules.sufficient_feed_body(feed_body, item.summary) if feed_rules
+                else bool(existing["full_text_collected"])
+            )
+        # Even identical input may need reclassification after a settings change.
+        target = _initial_status(body_is_full, fetch_page)
+        reclassify = (
+            (status in {"not_needed", "not_allowed"} and status != target)
+            or (body_is_full and status != "not_needed")
+        )
+        if duplicate and not reclassify:
             self._db.execute(
                 """UPDATE items SET last_seen_at=?, last_seen_run=?, dedup_key=?, guid=?,
                      duplicate_count=duplicate_count+1 WHERE item_id=?""",
                 (_utc(now), run_id, *_identity(existing, item, key), item_id),
             )
-            if fetch_page and existing["fulltext_status"] == "not_allowed":
-                self._db.execute(
-                    "UPDATE items SET fulltext_status='pending' WHERE item_id=?", (item_id,)
-                )
             return "duplicate"
 
-        self._keep_revision(item_id, now)
-        use_feed_body = bool(item.body) and (body_is_full or existing["body_origin"] != "page")
-        status = existing["fulltext_status"]
-        changed_article = existing["title"] != item.title or (
-            published is not None and _iso(published) != existing["published_at"]
-        )
-        if body_is_full:
-            status = "not_needed"
-        elif not item.body and existing["full_text_collected"] and not changed_article:
-            pass  # the feed dropped its body; the stored one is still right
-        elif fetch_page and (changed_article or status in {"not_allowed", "not_needed"}):
-            status = "pending"  # the page may have been corrected too
-        elif status == "not_needed":
-            status = "not_allowed"
-        restarted = status == "pending" and existing["fulltext_status"] != "pending"
+        if not duplicate or existing["body_origin"] == "page":
+            self._keep_revision(item_id, now)
+        if item.body and not body_is_full and existing["body_origin"] == "page":
+            # The current body is the page. Compare with the excerpt it replaced.
+            previous = self._db.execute(
+                """SELECT body FROM item_revisions WHERE item_id=? AND body_origin='feed'
+                   ORDER BY id DESC LIMIT 1""", (item_id,),
+            ).fetchone()
+            changed_article |= previous is None or previous["body"] != item.body
+        keep_page = existing["body_origin"] == "page" and not changed_article and not body_is_full
+        if not keep_page and (changed_article or reclassify or body_is_full):
+            status = target
+            self._db.execute(
+                """UPDATE items SET fulltext_cycles=0, fulltext_not_before=NULL,
+                     fulltext_error=NULL, fulltext_message=NULL, fulltext_fetched_at=NULL
+                   WHERE item_id=?""", (item_id,),
+            )
+        filled = set(json.loads(existing["filled_from_page"]))
+        if item.title:
+            filled.discard("title")
+        if item.author:
+            filled.discard("author")
+        if published is not None:
+            filled.discard("published_at")
         self._db.execute(
             """UPDATE items SET source_name=?, source_type=?, title=?, original_url=?, canonical_url=?, dedup_key=?,
                  guid=?, published_at=COALESCE(?, published_at), published_utc=COALESCE(?, published_utc),
@@ -369,18 +398,17 @@ class CollectionStore:
                  author=COALESCE(NULLIF(?, ''), author), summary=COALESCE(NULLIF(?, ''), summary),
                  body=?, body_origin=?, full_text_collected=?, incoming_hash=?,
                  last_seen_at=?, last_seen_run=?, duplicate_count=duplicate_count+1,
-                 fulltext_status=?, fulltext_cycles=CASE WHEN ? THEN 0 ELSE fulltext_cycles END,
-                 fulltext_not_before=CASE WHEN ? THEN NULL ELSE fulltext_not_before END,
+                 fulltext_status=?, filled_from_page=?,
                  story_checked_at=CASE WHEN ? THEN NULL ELSE story_checked_at END
                WHERE item_id=?""",
-            (source.name, source.source_type, item.title, item.original_url, url, *_identity(existing, item, key),
+            (source.name, source.source_type, title, item.original_url, url, *_identity(existing, item, key),
              _iso(published), _utc_or_none(published), item.published_at, item.author, item.summary,
-             item.body if use_feed_body else existing["body"],
-             "feed" if use_feed_body else existing["body_origin"],
-             body_is_full if use_feed_body else existing["full_text_collected"],
-             incoming_hash, _utc(now), run_id, status, restarted, restarted, changed_article, item_id),
+             existing["body"] if keep_page else feed_body,
+             "page" if keep_page else ("feed" if feed_body else ""),
+             keep_page or body_is_full, incoming_hash, _utc(now), run_id, status,
+             json.dumps(sorted(filled)), changed_article, item_id),
         )
-        return "updated"
+        return "duplicate" if duplicate else "updated"
 
     def _find(self, item: NormalizedFeedItem, key: str, url: str) -> sqlite3.Row | None:
         row = self._db.execute(
@@ -423,7 +451,7 @@ class CollectionStore:
         """Return items in the format shared with the drafting lane."""
 
         rows = self._db.execute(
-            """SELECT * FROM items WHERE full_text_collected OR NOT ?
+            """SELECT * FROM items WHERE title!='' AND (full_text_collected OR NOT ?)
                ORDER BY published_utc IS NULL, published_utc, item_id""", (full_text_only,)
         )
         return tuple(
@@ -441,6 +469,18 @@ class CollectionStore:
 
     # -- full text --------------------------------------------------------
 
+    def accept_feed_body(self, item_id: str) -> None:
+        """A pending excerpt now meets the current feed rule without a page request."""
+
+        with self._db:
+            self._db.execute(
+                """UPDATE items SET full_text_collected=1, fulltext_status='not_needed',
+                     fulltext_cycles=0, fulltext_not_before=NULL, fulltext_error=NULL,
+                     fulltext_message=NULL, fulltext_fetched_at=NULL
+                   WHERE item_id=? AND body_origin='feed' AND fulltext_status='pending'""",
+                (item_id,),
+            )
+
     def pending_fulltext(self, source_id: str, now: datetime, limit: int) -> list[dict]:
         return self._rows(
             """SELECT * FROM items WHERE source_id=? AND fulltext_status='pending'
@@ -451,7 +491,7 @@ class CollectionStore:
 
     def save_fulltext(
         self, item_id: str, body: str, *, published: datetime | None, published_raw: str,
-        author: str, now: datetime,
+        author: str, now: datetime, title: str = "",
     ) -> None:
         """Store page text. Page metadata only fills values the feed did not give."""
 
@@ -460,6 +500,8 @@ class CollectionStore:
             if row is None:
                 raise StorageError(f"Unknown item {item_id}")
             filled = set(json.loads(row["filled_from_page"]))
+            if not row["title"] and title:
+                filled.add("title")
             if row["published_at"] is None and published is not None:
                 filled.add("published_at")
             else:
@@ -470,6 +512,7 @@ class CollectionStore:
                 self._keep_revision(item_id, now)
             self._db.execute(
                 """UPDATE items SET body=?, body_origin='page', full_text_collected=1,
+                     title=CASE WHEN title='' THEN ? ELSE title END,
                      published_at=COALESCE(published_at, ?), published_utc=COALESCE(published_utc, ?),
                      published_raw=CASE WHEN published_raw='' THEN ? ELSE published_raw END,
                      author=CASE WHEN author='' THEN ? ELSE author END, filled_from_page=?,
@@ -477,8 +520,9 @@ class CollectionStore:
                      fulltext_cycles=fulltext_cycles+1, fulltext_fetched_at=?,
                      story_checked_at=CASE WHEN ? THEN NULL ELSE story_checked_at END
                    WHERE item_id=?""",
-                (body, _iso(published), _utc_or_none(published), published_raw if published else "",
-                 author, json.dumps(sorted(filled)), _utc(now), published is not None, item_id),
+                (body, title, _iso(published), _utc_or_none(published), published_raw,
+                 author, json.dumps(sorted(filled)), _utc(now),
+                 published is not None or not row["title"], item_id),
             )
 
     def fail_fulltext(
@@ -508,7 +552,7 @@ class CollectionStore:
 
     def items_awaiting_story_check(self) -> list[StoryItem]:
         return [_story_item(row) for row in self._db.execute(
-            """SELECT * FROM items WHERE story_checked_at IS NULL
+            """SELECT * FROM items WHERE title!='' AND story_checked_at IS NULL
                ORDER BY published_utc IS NULL, published_utc, item_id"""
         )]
 

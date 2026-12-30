@@ -15,7 +15,7 @@ from typing import TypeVar
 import logging
 import time
 
-from ..processing.normalization import normalize_feed_items
+from ..processing.normalization import normalize_feed_item
 from ..processing.story_candidates import (
     FollowUpSuggestion, StoryItem, StoryRules, arrange_groups, follow_up_match, group_match,
     missing_reason, suggest_follow_ups,
@@ -240,17 +240,25 @@ class _Cycle:
         settings = self.config.settings_for(source)
         counts = ItemCounts()
         first_error = ""
-        for result in normalize_feed_items(items):
+        fetch_page = settings.can_fetch_page(source)
+        for raw in items:
+            result = normalize_feed_item(raw, require_title=not fetch_page)
             if result.item is None:
                 counts.invalid += 1
                 first_error = first_error or " ".join(result.errors)
                 continue
             item = result.item
+            body_is_full = settings.fulltext.sufficient_feed_body(item.body, item.summary)
+            if not item.title and body_is_full:
+                # Do not make an extra request solely for a missing headline.
+                counts.invalid += 1
+                first_error = first_error or "Missing required field: title."
+                continue
             outcome = self.store.save_item(
                 self.report.run_id, source, item,
                 published=parse_published(item.published_at, naive_offset=settings.naive_offset),
-                body_is_full=len(item.body) >= settings.fulltext.min_feed_body_chars,
-                fetch_page=settings.fulltext.allowed, now=self.clock(),
+                body_is_full=body_is_full, fetch_page=fetch_page, now=self.clock(),
+                feed_rules=settings.fulltext,
             )
             setattr(counts, outcome, getattr(counts, outcome) + 1)
         message = f"{counts.invalid} item(s) were not stored. First reason: {first_error}"
@@ -260,7 +268,7 @@ class _Cycle:
 
     def _collect_fulltext(self, source: Source) -> None:
         settings = self.config.settings_for(source)
-        if not settings.fulltext.allowed:
+        if not settings.can_fetch_page(source):
             return
         state = self.store.source_state(source.source_id)
         if state and state["not_before"] and datetime.fromisoformat(state["not_before"]) > self.clock():
@@ -272,14 +280,29 @@ class _Cycle:
         for row in rows:
             attempts = _Attempts()
             url = row["original_url"]
+            # Eligibility may have changed since a retry or interrupted cycle.
+            if row["body_origin"] == "feed" and settings.fulltext.sufficient_feed_body(
+                row["body"], row["summary"]
+            ):
+                self.store.accept_feed_body(row["item_id"])
+                continue
             try:
+                if source.collection_method == "listing" and (
+                    not settings.listing or not settings.listing.accepts_article(access, url)
+                ):
+                    raise CollectionError(ErrorKind.NOT_ELIGIBLE, "Link no longer matches listing rules.")
                 response = self._request(
                     attempts, source, "fulltext", url, lambda: self.client.get(access, url),
                     item_id=row["item_id"],
                 )
-                page = extract_article(response, settings.fulltext, summary=row["summary"])
+                page = extract_article(
+                    response, settings.fulltext, summary=row["summary"],
+                    partial_body=row["body"] if row["body_origin"] == "feed" else "",
+                )
+                if not row["title"] and not page.title:
+                    raise CollectionError(ErrorKind.EXTRACTION_FAILED, "Missing article headline.")
                 self.store.save_fulltext(
-                    row["item_id"], page.body,
+                    row["item_id"], page.body, title=page.title,
                     published=parse_published(page.published, naive_offset=settings.naive_offset),
                     published_raw=page.published, author=page.author, now=self.clock(),
                 )

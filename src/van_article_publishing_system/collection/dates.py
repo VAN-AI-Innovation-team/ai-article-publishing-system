@@ -33,7 +33,13 @@ def parse_published(
         return None
     parsed: datetime | None = None
     if date_format is not None:
-        if not any(code in date_format for code in ("%H", "%I")):
+        # strptime silently supplies 1900-01-01 for a clock without a date.
+        codes = set(re.findall(r"%([A-Za-z])", date_format.replace("%%", "")))
+        date_known = (
+            (codes & {"Y", "y"} and ("j" in codes or ("d" in codes and codes & {"m", "b", "B"})))
+            or {"G", "V", "u"} <= codes
+        )
+        if not date_known or not ("H" in codes or {"I", "p"} <= codes):
             return None
         try:
             parsed = datetime.strptime(text, date_format)
