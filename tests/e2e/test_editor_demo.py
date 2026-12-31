@@ -574,6 +574,89 @@ def test_local_model_failure_retry_restart_and_review(tmp_path, monkeypatch, for
         stop(server)
 
 
+def test_guide_request_and_edited_evidence_through_desk(tmp_path, monkeypatch):
+    model = "fixture:small"
+    pipeline = build_pipeline(tmp_path, ollama_model=model,
+                              references_path=chain.DEMO / "style_references.yaml")
+    desk = EditorDesk(tmp_path / "news-demo.sqlite", pipeline)
+    release = CollectedItem("release", "fixture", "합성", "http://wire.test/bus", "2026-01-01T09:00:00+09:00",
+                            "가상 지역 반도체 공장 수출 실적과 올해 연간 매출 증가율 비교 결과 발표",
+                            "수출은 5% 증가했다. 매출은 3% 늘었다.", True, source_type="domestic_press_release")
+    wire = replace(release, item_id="wire", source_type="foreign_media", title="Treaty summit",
+                   original_url="http://wire.test/summit",
+                   body_text="The plant can make 5,000 boxes a day. Talks start at 13:20 London time.")
+    pipeline.collect = lambda: Collected((release, wire))
+    calls = []
+
+    def respond(path, **params):
+        if path == "/api/show":
+            return {"details": {"format": "gguf"}, "model_info": {"general.architecture": "fixture"}}
+        system, user = params["messages"]
+        data = json.loads(user["content"])
+        calls.append((system["content"], data))
+        texts = ([release.title, "수출은 5% 증가했다.", "매출은 3% 늘었다.", "수출은 5% 증가했다."]
+                 if data["category"] == "economy" else
+                 ["조약 정상회담", "공장은 하루 5천상자를 생산할 수 있다.",
+                  "공장(plant)은 하루 5천상자를 생산한다.", "런던 13:20에 회담을 시작한다."])
+        output = {k: [{"text": text, "sources": [sid]}]
+                  for k, text, sid in zip(chain.FIELDS, texts, ["t0", "s1", "s2", "s1"])}
+        if data["category"] == "international":
+            output["body"][0]["sources"] = ["s1"]
+            output["summary"][0]["sources"] = ["s2"]
+            output["body"].append(output["summary"][0])
+        output["review"] = {"unverified": ["내부 합성 검수"], "notation_exceptions": []}
+        return {"model": model, "done": True, "done_reason": "stop",
+                "message": {"role": "assistant", "content": json.dumps(output)}}
+
+    monkeypatch.setattr(pipeline.provider, "_post", respond)
+    assert desk.run_intake()["drafted"] == 2
+    server = serve(desk)
+    try:
+        web = Browser(server)
+        for system, data in calls:
+            economy = data["category"] == "economy"
+            ref, = data["style_references"]
+            assert (ref["id"], ref["weight"]) == (("R9", 70) if economy else ("R8", 60))
+            assert ref["note"] not in system and "미승인 합성" not in str(data)
+            assert ref["note"] not in str(data["source_sentences"] + data["facts"])
+            key = "release" if economy else "wire"
+            page = web.get("/article?id=" + key)
+            assert f'{ref["id"]} {ref["weight"]}%' in page and "내부 합성 검수" in page
+            assert ref["note"] not in page + str(pipeline.results.latest(key))
+            for term in ("발표 기관", "퍼센트포인트", "35자"):
+                assert (term in system) == (term in page) == economy
+            for term in ("번안에서도", "국제기구별", "40자"):
+                assert (term in system) == (term in page) == (not economy)
+
+        page = web.get("/article?id=release")
+        assert f"제목 {len(release.title)}/35자 초과" in page
+        assert web.post("/recheck", **fields(server, "release"))[0] == 303
+        assert "/35자 초과" in web.get("/article?id=release")
+        assert web.post("/save", **fields(server, "release", title="수출은 5% 증가했다."))[0] == 303
+        page = web.get("/article?id=release")
+        assert "/35자 초과" not in page and "/35자" in page
+        assert len(calls) == 2
+        # Rechecking an edited translation must not discard its untouched neighbour's citation.
+        report = desk.view("wire")["report"]
+        assert "capacity_as_output" in {p["code"] for p in report["claims"][2]["problems"]}
+        body = "공장(plant)은 하루 5천상자를 생산할 수 있다.\n런던 13:20에 회담을 시작한다."
+        assert web.post("/save", **fields(server, "wire", body=body))[0] == 303
+        current = desk.view("wire")["report"]["claims"]
+        assert current[3]["spans"] == report["claims"][3]["spans"]
+        assert all([p["code"] for p in c["problems"]] == ["cross_language"] for c in current)
+        web.role("approver")
+        assert send(server, web, "release") == 422 and not desk.cms.drafts()
+        assert web.post("/approve", **fields(server, "release"))[0] == 303
+        assert send(server, web, "release") == 303
+        payload = desk.cms.drafts()[0]["payload"]
+        assert payload["title"] == "수출은 5% 증가했다." and payload["status"] == "draft"
+        assert payload["sectionId"] == 9003  # distinct from the source-based economy guide
+        assert not any(term in str(payload) for term in ("내부 합성", "증감 수치 뒤에", "R9", "guidance"))
+        assert len(calls) == 2
+    finally:
+        stop(server)
+
+
 def test_model_note_corrections_use_stored_sources_without_clearing_warnings(tmp_path, monkeypatch):
     pipeline = build_pipeline(tmp_path, ollama_model="fixture:small")
     item = CollectedItem("notes", "fixture", "합성", "http://wire.test/bus", "2026-10-05T11:00:00+09:00",

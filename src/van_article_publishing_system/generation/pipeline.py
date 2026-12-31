@@ -21,7 +21,7 @@ from .providers import (
     REVIEW_FIELDS, DraftProvider, DraftRequest, ExtractiveProvider, OllamaProvider, ProviderError,
     response_object,
 )
-from .style import Style, StyleGuide, check_style, load_style_guide
+from .style import Reference, Style, StyleGuide, check_style, load_style_guide
 
 logger = logging.getLogger(__name__)
 MAX_OUTPUT_CHARS = 200_000
@@ -132,7 +132,8 @@ def parse_output(raw: str, sheet: FactSheet) -> Draft:
     return _parse_response(raw, sheet)[0]
 
 
-def _parse_response(raw: str, sheet: FactSheet, *, strict: bool = False) -> tuple[Draft, dict[str, list[str]]]:
+def _parse_response(raw: str, sheet: FactSheet, *, strict: bool = False,
+                    references: tuple[Reference, ...] = ()) -> tuple[Draft, dict[str, list[str]]]:
     """Strictly validate provider JSON; anything unexpected raises ProviderError.
 
     Legacy providers retain unknown ids for the checker. Local models must
@@ -180,6 +181,14 @@ def _parse_response(raw: str, sheet: FactSheet, *, strict: bool = False) -> tupl
             claims.append(Claim(name, row["text"].strip(),
                                 tuple(spans[i] for i in ids if i in spans),
                                 tuple(i for i in ids if i not in spans)))
+    if references:
+        # A provider can echo its input in either public or internal fields.
+        # Reject the response before persisting it, without quoting the private text.
+        returned = [c.text for c in claims] + [s for rows in review.values() for s in rows]
+        returned += [sid for c in claims for sid in c.unknown_sources]
+        for ref in references:
+            if any(ref.note in text for text in returned) or any(ref.id in c.unknown_sources for c in claims):
+                raise ProviderError("참고 메모를 응답에 옮기거나 원문 근거로 사용할 수 없습니다.")
     return Draft(tuple(claims)), review
 
 
@@ -197,10 +206,14 @@ def process(document: SourceDocument, settings: Settings,
         provider = ExtractiveProvider()
     draft, changes, extra, review = None, [], list(restrictions), {}
     try:
-        raw = provider.generate(DraftRequest(sheet, style, kind.category, kind.article_type, kind))
-        draft, review = _parse_response(raw, sheet, strict=isinstance(provider, OllamaProvider))
+        requested = replace(style, references=()) if isinstance(provider, ExtractiveProvider) else style
+        raw = provider.generate(DraftRequest(sheet, requested, kind.category, kind.article_type, kind))
+        draft, review = _parse_response(raw, sheet, strict=isinstance(provider, OllamaProvider),
+                                        references=requested.references)
     except Exception as exc:  # any provider failure must end in review, not in a crash
         reason = str(exc) if isinstance(exc, ProviderError) else type(exc).__name__
+        if any(ref.note in reason for ref in style.references):
+            reason = type(exc).__name__
         logger.warning("Draft generation failed for %s: %s", document.item_id, type(exc).__name__)
         extra.append(Finding("generation_failed", "needs_review", f"초안을 만들지 못했습니다: {reason}"))
     if draft:

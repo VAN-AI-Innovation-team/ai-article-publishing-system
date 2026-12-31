@@ -17,6 +17,7 @@ def main(argv=None) -> int:
     parser.add_argument("--reset", action="store_true", help="데모 기록을 지우고 처음부터 시작")
     parser.add_argument("--no-open", action="store_true", help="브라우저를 자동으로 열지 않음")
     parser.add_argument("--ollama-model", help="새 초안에 설치된 로컬 Ollama 모델 사용 (이름:태그)")
+    parser.add_argument("--references", type=Path, help="새 초안 생성용 승인 문체 메모 YAML")
     parser.add_argument("--review-rules", type=Path, help="승인된 로컬 names.yaml 및 expressions.yaml 폴더")
     args = parser.parse_args(argv)
     try:
@@ -47,7 +48,8 @@ def main(argv=None) -> int:
             print("데모가 이미 켜져 있습니다. 먼저 끄고 다시 해 주세요.")
             return 1
     try:
-        pipeline = build_pipeline(args.data, review_rules=args.review_rules, ollama_model=args.ollama_model)
+        pipeline = build_pipeline(args.data, review_rules=args.review_rules, ollama_model=args.ollama_model,
+                                  references_path=args.references)
     except (ValueError, OSError) as exc:
         print(f"검수 설정을 확인하세요. {exc}")
         return 1

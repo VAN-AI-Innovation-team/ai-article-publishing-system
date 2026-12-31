@@ -121,3 +121,40 @@ def test_incomplete_publication_keeps_raw_value_separate_and_escaped(tmp_path):
     assert checked.evidence.status == "needs_review"
     assert checked.evidence.sources[0].published_at is None
     assert [p["code"] for p in checked.report["general"]] == ["source_incomplete"]
+
+
+@pytest.mark.parametrize(("source", "faithful", "altered", "code"), [
+    ("The council said a hospital has opened.", "의회는 병원이 문을 열었다고 알렸다.",
+     "의회가 병원을 열었다.", "attribution_unclear"),
+    ("Production capacity is 8,400 boxes a day.", "하루 상자 8400개를 생산할 수 있다.",
+     "하루 8400상자를 생산했다.", "capacity_as_output"),
+    ("The factory produced 30 boxes.", "공장은 30상자를 생산했다.",
+     "공장은 30상자를 생산할 수 있다.", "output_as_capacity"),
+    ("The factory can produce 30 boxes an hour.", "공장은 30상자를 시간당 생산할 수 있다.",
+     "공장은 시간당 30상자를 생산하는 중이다.", "capacity_as_output"),
+    (CAPACITY, "작업장은 매주 최대 상자 1200개를 생산할 수 있다.",
+     "작업장은 매일 최대 1200상자를 생산할 수 있다.", "capacity_period_changed"),
+    ("The plant can make 5,000 boxes a day and employs 42 people.",
+     "공장은 하루 5천상자를 생산할 수 있고 42명을 고용한다.",
+     "공장은 5000상자를 생산할 수 있다.", "capacity_period_changed"),
+    ("Exports rose 2.5 percentage points.", "수출은 2.5%포인트 올랐다.",
+     "수출은 2.5% 올랐다.", "unit_changed"),
+    ("Apply by May 3.", "신청은 5월 3일까지다.", "신청은 5월 3일부터다.", "schedule_bound_changed"),
+    ("Apply from June 8.", "신청은 6월 8일부터다.", "신청은 6월 8일이다.", "schedule_bound_changed"),
+    ("Apply by 13:20 London time.", "신청은 런던 시간 13:20까지다.",
+     "신청은 13:20까지다.", "time_zone_changed"),
+    ("Apply by 13:20 (London time).", "신청은 런던 시간 13:20까지다.",
+     "신청은 런던 시간 13:20부터다.", "schedule_bound_changed"),
+    ("Doors open at 15:30 New York time.", "뉴욕 현지 시각 15:30에 개장한다.",
+     "도쿄 15:30에 개장한다.", "time_zone_changed"),
+])
+def test_adaptation_distinguishes_preserved_and_changed_evidence(source, faithful, altered, code):
+    assert findings(source, ("s1", faithful)) == {"cross_language"}
+    assert {"cross_language", code} <= findings(source, ("s1", altered))
+
+
+def test_metric_unit_before_korean_particle_is_part_of_the_figure():
+    source = "화물의 무게는 30kg이다."
+    assert not findings(source, ("s1", "무게는 30킬로그램이다."))
+    assert "unit_unclear" in findings(source, ("s1", "무게는 30이다."))
+    assert "unit_changed" in findings(source, ("s1", "무게는 30g이다."))

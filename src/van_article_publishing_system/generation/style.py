@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from ..verification.config import read_yaml
+from ..verification.extract import sentences
 from ..verification.models import Draft, Finding
 
 _LIMITS = ("title_max_chars", "lead_sentences", "body_max_sentences", "summary_sentences")
@@ -70,9 +71,9 @@ def _percentages(values, path):
 
 
 def _approved_notes(path, identifiers):
-    data = read_yaml(path)
+    data = read_yaml(path, strict=True)
     notes = data.get("references")
-    if not isinstance(notes, dict):
+    if set(data) != {"confirmed", "references"} or not isinstance(notes, dict):
         raise ValueError(f"{path}: references must be keyed by anonymous id")
     approved = {}
     for key, row in notes.items():
@@ -86,7 +87,7 @@ def _approved_notes(path, identifiers):
 
 
 def load_style_guide(path: str | Path, *, references_path: str | Path | None = None) -> StyleGuide:
-    data = read_yaml(path)
+    data = read_yaml(path, strict=True)
     sections = data.get("sections")
     if not isinstance(sections, dict) or not isinstance(sections.get("default"), dict):
         raise ValueError(f"{path}: 'sections.default' is required")
@@ -103,7 +104,7 @@ def load_style_guide(path: str | Path, *, references_path: str | Path | None = N
             raise ValueError(f"{where}: instructions must be a list of strings")
 
     policy_path = Path(path).with_name("editorial.yaml")
-    policy = read_yaml(policy_path)
+    policy = read_yaml(policy_path, strict=True)
     mix, weights = policy.get("category_mix"), policy.get("reference_weights")
     _percentages(mix, policy_path)
     if not isinstance(weights, dict) or weights.keys() != mix.keys():
@@ -118,15 +119,21 @@ def load_style_guide(path: str | Path, *, references_path: str | Path | None = N
     return StyleGuide(sections, data["confirmed"] and policy["confirmed"], mix, weights, notes)
 
 
+def lengths(draft: Draft) -> dict[str, int]:
+    return {"title": len(draft.text("title")), **{
+        name: len(sentences(draft.text(name))) for name in ("lead", "body", "summary")}}
+
+
 def check_style(draft: Draft, style: Style) -> tuple[Finding, ...]:
     """Length limits only. Style is advice (``info``) and never blocks a draft."""
     found = []
-    if len(draft.text("title")) > style.title_max_chars:
+    counts = lengths(draft)
+    if counts["title"] > style.title_max_chars:
         found.append(Finding("style:title_length", "info",
                              f"제목이 {style.title_max_chars}자를 넘습니다.", "title"))
     for name, limit in (("lead", style.lead_sentences), ("body", style.body_max_sentences),
                         ("summary", style.summary_sentences)):
-        if len(draft.of(name)) > limit:
+        if counts[name] > limit:
             found.append(Finding(f"style:{name}_length", "info",
                                  f"{name} 문장 수가 {limit}개를 넘습니다.", name))
     return tuple(found)
