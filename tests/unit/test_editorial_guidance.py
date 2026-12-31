@@ -121,6 +121,71 @@ def test_approval_cannot_be_guessed(tmp_path, notes):
         settings_with_notes(tmp_path, notes=notes)
 
 
+@pytest.mark.parametrize("bad", [
+    "confirmed: false\nconfirmed: true\nreferences: {}",
+    "confirmed: true\nreferences:\n  R9: {approved: false, approved: true, note: private-sample-note}",
+    "confirmed: true\nreferences:\n  R9: {approved: false, note: private-sample-note}\n  R9: {approved: true, note: private-sample-note}",
+    "confirmed: true\nreferences: {}\nextra: private-sample-note",
+    "confirmed: true\nreferences: [private-sample-note",
+])
+def test_invalid_reference_file_stops_before_generation(tmp_path, bad, capsys):
+    from van_article_publishing_system.generation.__main__ import main
+    from van_article_publishing_system.web.__main__ import main as demo
+
+    path = tmp_path / "notes.yaml"
+    path.write_text(bad, encoding="utf-8")
+    with pytest.raises(ValueError):
+        build_pipeline(tmp_path, references_path=path)
+    assert main(["tests/fixtures/ai_processing/articles.json", "--references", str(path)]) == 2
+    assert demo(["--data", str(tmp_path), "--no-open", "--references", str(path)]) == 1
+    logs = capsys.readouterr()
+    assert "private-sample-note" not in logs.out + logs.err
+    assert not list(tmp_path.glob("*.sqlite"))
+
+
+def test_offline_reference_preview_is_opt_in(monkeypatch, capsys, tmp_path):
+    from van_article_publishing_system.generation.__main__ import main
+
+    monkeypatch.setenv("VAN_DRAFT_PROVIDER", "extractive")
+    args = ["tests/fixtures/ai_processing/articles.json", "--json"]
+    assert main(args) == 0
+    assert all(not r["style"]["references"] for r in json.loads(capsys.readouterr().out))
+    assert main([*args, "--references", "examples/editor_demo/style_references.yaml"]) == 0
+    output = capsys.readouterr().out
+    press, other, wire = json.loads(output)
+    for row in (press, wire):
+        assert row["style"]["references"] == [{"id": "R9", "weight": 70}]
+        assert row["provider"] == "extractive-offline"
+    assert not other["style"]["references"]
+    assert "증감 수치 뒤에" not in output
+    assert main([*args, "--references", str(tmp_path / "absent.yaml")]) == 2
+
+
+@pytest.mark.parametrize("location", ["article", "review", "citation", "error"])
+def test_provider_cannot_return_private_material_or_cite_it(tmp_path, location):
+    from van_article_publishing_system.generation.providers import ProviderError
+
+    note = NOTES["R9"]["note"]
+    data = {field: [{"text": "수출은 5% 증가했다.", "sources": ["s1"]}] for field in FIELDS}
+    if location == "article":
+        data["title"][0]["text"] = note
+    elif location == "review":
+        data["review"] = {**REVIEW, "unverified": ["s1 " + note]}
+    elif location == "citation":
+        data["body"][0]["sources"].append("R9")
+
+    def generate(request):
+        if location == "error":
+            raise ProviderError(note)
+        return json.dumps(data)
+
+    provider = SimpleNamespace(name="stub", generate=generate)
+    result = process(document_from_item(ITEM), settings_with_notes(tmp_path), provider)
+    assert not result.draft and not result.review
+    assert note not in str(result.to_dict())
+    assert "generation_failed" in {f.code for f in result.report.findings}
+
+
 @pytest.mark.parametrize("change", ["invalid_total", "bool_weight", "missing_category", "unknown_id"])
 def test_invalid_policy_stops_loading(tmp_path, change):
     config = tmp_path / "config"
@@ -254,4 +319,8 @@ def test_unavailable_format_survives_recheck_and_source_revision(tmp_path):
     view = desk.view("story")
     assert view["report"]["classification"]["category"] == "politics"
     assert view["notes"]["generation"]["classification"]["category"] == "economy"
+    assert view["report"]["guidance"]["title_max_chars"] == 40
+    assert view["notes"]["generation"]["style"]["title_max_chars"] == 35
+    page = pages.article(pages.Page("editor", "", "/", desk.pipeline), view)
+    assert "이번 대조의 작성 지침" in page and "발의·의결" in page and "퍼센트포인트" in page
     assert not calls and not view["can_send"]

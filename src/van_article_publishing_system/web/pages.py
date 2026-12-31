@@ -405,6 +405,22 @@ def _note_editor(page: Page, v: dict) -> str:
     return "".join(parts)
 
 
+def _guide_limits(style: dict) -> str:
+    fields = {"title": "title_max_chars", "lead": "lead_sentences",
+              "body": "body_max_sentences", "summary": "summary_sentences"}
+    rows = []
+    for field, key in fields.items():
+        count = f'{e(style["lengths"][field])}/' if "lengths" in style else ""
+        unit = "자" if field == "title" else "문장"
+        row = f'{FIELD_NAMES[field]} {count}{e(style[key])}{unit}'
+        rows.append(f"<strong>{row} 초과</strong>" if field in style.get("advice", []) else row)
+    return " · ".join(rows)
+
+
+def _guide_rules(style: dict) -> str:
+    return '<ul class="problems">' + "".join(f"<li>{e(line)}</li>" for line in style["instructions"]) + "</ul>"
+
+
 def _guidance(page: Page, v: dict) -> str:
     kind = v["report"].get("classification")
     generated = v["notes"].get("generation")
@@ -424,14 +440,22 @@ def _guidance(page: Page, v: dict) -> str:
 <p>유형 <strong>{e(kind["type_label"] or "미정")}</strong> · {e(kind["type_reason"])}</p>
 <details><summary>분류 근거</summary><p>출처 유형 {e(evidence["source_type"] or "미상")}</p>
 <p>{"<br>".join(signals)}</p></details>"""
+    current = v["report"].get("guidance")
+    if current:
+        sample = "" if current["confirmed"] else " · 예시 지침"
+        result += f"""<h3>저장본 분량 / 권장 상한{sample}</h3><p>{_guide_limits(current)}</p>
+<p class="hint">분량은 참고용입니다. 문체와 사실관계는 원문 및 작성 지침과 직접 대조하세요.</p>"""
+        if not generated or current["instructions"] != generated["style"]["instructions"]:
+            result += f"""<details><summary>이번 대조의 작성 지침 · 재생성 없음</summary>
+{_guide_rules(current)}</details>"""
     if generated:
         initial, style = generated["classification"], generated["style"]
         refs = ", ".join(f'{r["id"]} {r["weight"]}%' for r in style["references"])
         if generated["provider"] == "extractive-offline":
             refs = "원문 발췌 방식으로 문체 참고 없음"
-        rules = "".join(f"<li>{e(line)}</li>" for line in style["instructions"])
         result += f"""<details><summary>최초 초안 작성 기준 · {e(initial["category_label"] or "미분류")} · {e(initial["type_label"] or "미정")}</summary>
-<p>생성기 {e(generated["provider"])} · 참고 자료 {e(refs or "승인 자료 없음")}</p><ul class="problems">{rules}</ul></details>
+<p>생성기 {e(generated["provider"])} · 참고 자료 {e(refs or "승인 자료 없음")}</p>
+<p>{_guide_limits(style)}</p>{_guide_rules(style)}</details>
 <h3>최초 초안 검수 메모</h3><p class="hint">공개 본문에서 제외됩니다. 핵심 주장 근거는 원문 대조 결과에서 문장별로 확인하세요.</p>"""
         if generated.get("name_changes"):
             result += _policy(generated["review_policy"]) + _name_changes(generated["name_changes"])
@@ -528,7 +552,7 @@ def _draft(page: Page, v: dict, typed: dict | None, editing: bool) -> str:
 {e(values["summary"])}</textarea>
 <div class="pair"><div><label for="category">분류</label><select id="category" name="category">{options}</select></div>
 <div><label for="tags">태그 <small>쉼표로 구분</small></label><input id="tags" name="tags" value="{e(values["tags"])}"></div></div>
-<p class="hint">{hint}분류는 연습용입니다. 태그는 원문과 대조하지 않습니다.</p>
+<p class="hint">{hint}모의 CMS 분류를 바꿔도 원문 기준 작성 지침은 유지됩니다. 태그는 원문과 대조하지 않습니다.</p>
 {_image_inputs(image, typed)}{_mapping_status(v)}
 <p class="actions"><button>저장하고 원문과 대조</button>{rights}</p></form>"""
 

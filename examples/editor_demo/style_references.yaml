@@ -1,0 +1,6 @@
+# 합성 입력 전용. 승인 플래그도 시험값이며 실자료 사용 권한을 뜻하지 않습니다.
+confirmed: true
+references:
+  R9: {approved: true, note: "증감 수치 뒤에 비교 기간을 짧게 덧붙인다."}
+  R4: {approved: false, note: "미승인 합성 문체 예문."}
+  R8: {approved: true, note: "각국의 입장을 서로 다른 문단에 배치한다."}

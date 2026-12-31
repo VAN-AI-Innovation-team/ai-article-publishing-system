@@ -31,6 +31,7 @@ from van_article_publishing_system.generation.providers import (
     DraftProvider, DraftRequest, ExtractiveProvider, OllamaProvider,
 )
 from van_article_publishing_system.generation.store import ResultStore
+from van_article_publishing_system.generation.style import Style, check_style, lengths
 from van_article_publishing_system.processing.candidates import NewsEvidence, evaluate_candidate, load_rules
 from van_article_publishing_system.processing.normalization import NormalizedFeedItem
 from van_article_publishing_system.verification.checks import verify_draft
@@ -78,15 +79,13 @@ class Collected:
     error: str | None = None  # the whole run could not finish
 
 
-class PlantedErrors:
+class PlantedErrors(ExtractiveProvider):
     """Demo only: copies source sentences, then plants listed mistakes to show the checker."""
-    name = "extractive-offline"
-
     def __init__(self, changes: Mapping[str, list[list[str]]]):
-        self.changes, self.inner = changes, ExtractiveProvider()
+        self.changes = changes
 
     def generate(self, request: DraftRequest) -> str:
-        data = json.loads(self.inner.generate(request))
+        data = json.loads(super().generate(request))
         for before, after in self.changes.get(canonical_url(request.sheet.source_url), ()):
             for rows in data.values():
                 for row in rows:
@@ -185,7 +184,7 @@ class NewsPipeline:
             "planted": (isinstance(self.provider, PlantedErrors) and not kind.restrictions()
                         and canonical_url(item.original_url) in self.provider.changes),
         }
-        checked = _checked(document, result.draft, result.report, 1, kind, result.review_policy)
+        checked = _checked(document, result.draft, result.report, 1, kind, result.style, result.review_policy)
         changes = [{"field": field, **asdict(c), "spans": checked.report["claims"][c.claim]["spans"]}
                    for field, c in result.name_changes]
         checked.report["name_changes"] = changes
@@ -216,28 +215,37 @@ class NewsPipeline:
             draft = retain_citations(draft, fields, document, prior)
         report = verify_draft(draft, document, settings.lexicon, settings.names)
         kind = classify(document, self.settings.categories)
+        style = settings.styles.select(kind.category, kind.article_type)
         report = Report((*kind.restrictions(), *unavailable, *check_expressions(draft, settings.expressions),
-                         *report.findings), report.checked_claims)
-        return _checked(document, draft, report, revision, kind, self.settings.review_policy())
+                         *check_style(draft, style), *report.findings), report.checked_claims)
+        return _checked(document, draft, report, revision, kind, style, self.settings.review_policy())
 
 
 def retain_citations(draft: Draft, fields, document, prior) -> Draft:
     """A lexical match can lose citations across languages or repeated passages.
 
-    Reuse the original ranges only for an unchanged field of the same source.
+    Reuse only unchanged text from the same source. Within an edited field,
+    require a unique sentence at the same position to avoid guessing between repeats.
     Never carry forward a confirmation or replace unknown source IDs.
     """
     claims = []
     for field in FIELDS:
         rows = [c for c in prior.get("claims", []) if c["field"] == field]
-        if (rows and "\n".join(c["text"] for c in rows) == fields[field]
-                and all(c.get("spans") for c in rows)):
-            original = [Claim(field, c["text"], tuple(Span(**s) for s in c["spans"]),
-                              tuple(c["unknown_sources"])) for c in rows]
-            if all(s.valid_for(document) for c in original for s in c.spans):
+        original = [Claim(field, c["text"], tuple(Span(**s) for s in c.get("spans", [])),
+                          tuple(c.get("unknown_sources", []))) for c in rows]
+        previous = [c.text for c in original]
+        if original and "\n".join(previous) == fields[field]:
+            if all(c.spans and all(s.valid_for(document) for s in c.spans) for c in original):
                 claims.extend(original)
                 continue
-        claims.extend(draft.of(field))
+        edited = draft.of(field)
+        current = [c.text for c in edited]
+        for i, claim in enumerate(edited):
+            if (i < len(original) and previous[i] == claim.text
+                    and previous.count(claim.text) == current.count(claim.text) == 1
+                    and original[i].spans and all(s.valid_for(document) for s in original[i].spans)):
+                claim = original[i]
+            claims.append(claim)
     return Draft(tuple(claims))
 
 
@@ -273,7 +281,7 @@ def draft_from_text(fields: Mapping[str, str], document: SourceDocument, setting
 
 
 def _checked(document: SourceDocument, draft: Draft, report: Report, revision: int,
-             kind: Classification, policy: dict) -> Checked:
+             kind: Classification, style: Style, policy: dict) -> Checked:
     evidence = adapter.evidence(document, draft, report, revision=revision)
     if evidence.status == "normal" and report.status != "normal":
         raise ProcessingError("verification")  # the gate must never be looser than the checker
@@ -287,7 +295,13 @@ def _checked(document: SourceDocument, draft: Draft, report: Report, revision: i
     general = [_problem(f) for f in report.findings if f.claim is None and f.severity != "info"]
     protected = [_problem(f) | {"field": f.field, "claim": f.claim}
                  for f in report.findings if f.code == "quoted_name"]
+    # A recheck selects the current guide but never sends reference material to a model.
+    guidance = {key: value for key, value in style.to_dict().items()
+                if key not in ("reference_weights", "references")}
+    guidance["lengths"] = lengths(draft)
+    guidance["advice"] = [f.field for f in report.findings if f.code.startswith("style:")]
     return Checked(evidence, {"claims": claims, "general": general, "classification": kind.to_dict(),
+                              "guidance": guidance,
                               "review_policy": policy, "protected_names": protected})
 
 
@@ -308,6 +322,7 @@ def is_fictional(url: str) -> bool:
 # --- Change outlets or the draft provider here -------------------------------
 
 def build_pipeline(data: str | Path, *, review_rules: Path | None = None,
+                   references_path: Path | None = None,
                    ollama_model: str | None = None) -> NewsPipeline:
     """Only an explicit startup option enables local AI. Ignore provider environment variables."""
     def read(name):
@@ -322,6 +337,7 @@ def build_pipeline(data: str | Path, *, review_rules: Path | None = None,
         notice = f"가상 매체의 새 초안에 {label} 사용을 요청합니다. 기사별 작성 방식과 근거를 확인하세요."
     return NewsPipeline(
         collection_config=DEMO / "collection.yaml", data=Path(data), provider=provider,
-        settings=load_settings(ROOT / "config" / "ai_processing", review_rules=review_rules),
+        settings=load_settings(ROOT / "config" / "ai_processing", review_rules=review_rules,
+                               references_path=references_path),
         label=label, notice=notice,
         news_evidence=read("news_evidence.yaml"))

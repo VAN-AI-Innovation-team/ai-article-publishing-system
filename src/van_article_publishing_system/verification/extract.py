@@ -169,6 +169,7 @@ _ENGLISH = {"thousand": 10**3, "million": 10**6, "billion": 10**9, "trillion": 1
             "bn": 10**9, "mn": 10**6}
 _UNITS = {
     "퍼센트포인트": "%p", "%포인트": "%p", "%p": "%p", "%P": "%p", "포인트": "포인트",
+    "percentage points": "%p", "percentage point": "%p", "퍼센트 포인트": "%p", "% 포인트": "%p",
     "퍼센트": "%", "프로": "%", "%": "%", "％": "%", "percent": "%",
     "원": "원", "won": "원", "달러": "달러", "dollars": "달러", "유로": "유로", "euros": "유로",
     "엔": "엔", "위안": "위안", "파운드": "파운드",
@@ -185,13 +186,16 @@ _UNITS = {
     "m": "m", "미터": "m", "cm": "cm", "㎡": "㎡", "제곱미터": "㎡", "평": "평", "층": "층",
     "GW": "GW", "MW": "MW", "GWh": "GWh", "MWh": "MWh", "도": "도",
 }
-_UNIT = "|".join(re.escape(u) + (r"\b" if u.isascii() and u.isalpha() else "")
+# Korean particles can follow Latin units directly. Do not split a longer symbol.
+_UNIT = "|".join(re.escape(u) + (r"(?![A-Za-z0-9²³])" if u.isascii() and u[-1].isalpha() else "")
                  for u in sorted(_UNITS, key=len, reverse=True))
 _NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _MULT = r"(?:[십백천]?(?:만(?!큼|에\s)|억|조(?!각|항|치|사))|[십백천])"
 _CHAIN = rf"{_NUM}(?:\s?{_MULT}(?:\s?{_NUM}(?!\s?[년월일]|\d))?)*"
 _NUMBER = re.compile(
-    rf"(?P<pre>약|최소|최대|최고|총|제|(?i:\bup to\b))?\s?(?P<cur>US\$|\$|₩|€|¥|£)?\s?"
+    rf"(?P<pre>약|최소|최대|최고|총|제|(?i:\bup to\b))?\s?"
+    rf"(?P<package>(?<![가-힣])(?:상자|박스)\s*(?={_CHAIN}\s?개(?!월|국|사)))?"
+    rf"(?P<cur>US\$|\$|₩|€|¥|£)?\s?"
     rf"(?<![A-Za-z\d.])(?P<num>{_CHAIN})(?P<yeo>\s?여)?"
     rf"(?:\s?(?P<eng>thousand|million|billion|trillion|bn|mn)\b)?\s?(?P<unit>{_UNIT})?"
     rf"(?P<dae>대(?=로|의|에|를|가|는|다|까지|[^{HANGUL}]|$))?(?:\s?(?P<post>이상|이하|미만|초과|가량|정도|안팎|쯤|넘))?")
@@ -246,6 +250,8 @@ def _numbers(text: str, taken: list[tuple[int, int]]) -> list[Token]:
         if overlaps((start, end), taken):
             continue
         unit = _UNITS.get(match["unit"] or "", "")
+        if unit == "개" and (match["package"] or re.search(r"(?<![가-힣])(?:상자|박스)\s*$", text[:match.start()])):
+            unit = "상자"
         # "5G", "3D": part of a name, compared as a word instead.
         if not unit and not match["eng"] and re.match(r"[A-Za-z]", text[match.end("num"):]):
             continue
@@ -255,6 +261,8 @@ def _numbers(text: str, taken: list[tuple[int, int]]) -> list[Token]:
         marks = [prefix, (match["yeo"] or "").strip(), match["dae"], match["post"]]
         qualifiers = tuple(sorted({_QUALIFIER[m] for m in marks if m in _QUALIFIER}))
         begin = match.start("cur") if match["cur"] else start
+        if match["package"]:
+            begin = match.start("package")
         if prefix in _QUALIFIER:
             begin = match.start("pre")
         body = text[begin:end]

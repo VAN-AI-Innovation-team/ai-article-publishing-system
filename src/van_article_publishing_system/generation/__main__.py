@@ -16,6 +16,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="사실 카드·초안·검증 결과를 만듭니다 (기본: 오프라인).")
     parser.add_argument("file", type=Path, help="기사 객체 또는 배열이 든 JSON 파일")
     parser.add_argument("--config", type=Path, default=Path("config/ai_processing"))
+    parser.add_argument("--references", type=Path, help="선택한 생성기에 전달할 수 있는 승인 문체 메모 YAML")
     parser.add_argument("--db", type=Path, help="결과를 저장할 SQLite 파일")
     parser.add_argument("--json", action="store_true", help="전체 결과를 JSON으로 출력")
     parser.add_argument("--review-rules", type=Path, help="승인된 로컬 names.yaml 및 expressions.yaml 폴더")
@@ -25,7 +26,8 @@ def main(argv=None) -> int:
             stream.reconfigure(encoding="utf-8")
     try:
         items = json.loads(args.file.read_text(encoding="utf-8"))
-        settings, provider = load_settings(args.config, review_rules=args.review_rules), provider_from_env()
+        settings = load_settings(args.config, review_rules=args.review_rules, references_path=args.references)
+        provider = provider_from_env()
     except (OSError, ValueError, ProviderError) as exc:
         print(f"오류: {exc}", file=sys.stderr)
         return 2

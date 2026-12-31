@@ -144,16 +144,14 @@ class _Checker:
         self._figures(claim, cited_text, add)
         self._names(claim, cited_text, foreign, add)
         self._quotes(index, claim, cited_text, foreign, add)
-        if _capacity_stated_as_output(cited_text, claim.text):
-            add("capacity_as_output", "needs_review",
-                "원문의 생산 능력을 실제 생산량으로 단정했는지 확인하세요.", evidence=" / ".join(texts))
+        self._capacity(claim, cited_text, add)
         # An extra Korean citation must not hide a translated source. Keep
         # the ordinary wording and single-source checks for mixed evidence.
         translated = [t for t in texts if korean and not is_korean(t) and re.search("[a-zA-Z]", t)]
         if foreign or translated:
             # Require a preceding subject cue, not an adjective like "reported losses".
             if (all(re.search(r"\w\s+(?:said|says|reported|announced|claimed)\b", t, re.I) for t in texts)
-                    and not re.search(r"밝혔|말했|전했|보도했|발표했|주장했|설명했|따르면|다고 했다", claim.text)):
+                    and not re.search(r"밝혔|말했|전했|보도했|발표했|주장했|설명했|따르면|다고\s*(?:했다|알렸다)", claim.text)):
                 add("attribution_unclear", "needs_review",
                     "발언·보도 주체를 사건의 행위자로 바꾸거나 출처를 생략했는지 확인하세요.",
                     evidence=" / ".join(texts))
@@ -183,6 +181,28 @@ class _Checker:
 
     # -- numbers, dates, times -----------------------------------------------------
 
+    @staticmethod
+    def _capacity(claim: Claim, cited: str, add) -> None:
+        production = [(t.value, kind, _period(cited, t, tail)) for t, tail in _quantities(cited)
+                      if (kind := _production_kind(cited[:t.start], tail))]
+        if not production:
+            return
+        for token, tail in _quantities(claim.text):
+            value, unit, _ = token.value
+            matches = [(kind, p) for (n, u, _), kind, p in production
+                       if value == n and (not unit or not u or unit == u)]
+            periods = {p for kind, p in matches if kind == "capacity"}
+            draft_kind = _production_kind(claim.text[:token.start], tail)
+            if periods and draft_kind == "output":
+                add("capacity_as_output", "needs_review",
+                    "원문의 생산 능력을 실제 생산량으로 단정했는지 확인하세요.", token, evidence=cited)
+            if matches and not periods and draft_kind == "capacity":
+                add("output_as_capacity", "needs_review",
+                    "원문의 생산 실적을 생산 능력으로 바꿨는지 확인하세요.", token, evidence=cited)
+            if periods and _period(claim.text, token, tail) not in periods:
+                add("capacity_period_changed", "needs_review",
+                    "생산 능력의 기준 기간이 원문과 다르거나 빠졌습니다.", token, evidence=cited)
+
     def _figures(self, claim: Claim, cited: str, add) -> None:
         source = figures(cited)
         source_units = annotated_number_units(cited)
@@ -205,7 +225,7 @@ class _Checker:
                         "시작·종료 시점 또는 기한을 나타내는 표현이 다릅니다.", token, evidence=cited)
                 if token.kind == "time" and _zone(claim.text, token) not in {_zone(cited, s) for s in equivalents}:
                     add("time_zone_changed", "needs_review",
-                        "시각 앞의 지역·시간대가 근거와 다릅니다.", token, evidence=cited)
+                        "시각의 지역·시간대가 근거와 다릅니다.", token, evidence=cited)
             if token.kind == "date" and severity == "normal":
                 # Same numbers alone don't establish what happened on which day.
                 role = _date_role(claim.text, token)
@@ -577,37 +597,55 @@ def _quantities(text: str):
             yield token, suffix
 
 
-_CAN_PRODUCE = re.compile(r"\b(?:can|is able to)\s+(?:make|produce|manufacture)\s*$", re.I)
-_CAPACITY = re.compile(r"(?:생산|제조)\s*(?:할\s*수|해\s*낼\s*수|가능|능력)|만들\s*수")
-_OUTPUT = re.compile(r"(?:생산|제조)\s*(?:한다|하며|하고|했|해(?!\s*낼\s*수)|중|$)|만든다|만들었다|만들고")
+_CAN_PRODUCE = re.compile(r"(?:\b(?:can|is able to)\s+(?:make|produce|manufacture)"
+                          r"|\bproduction capacity\s+(?:of|is)|(?:생산|제조)\s*능력[은이]?)\s*$", re.I)
+_CAPACITY = re.compile(r"(?:생산|제조)\s*(?:할\s*수|해\s*낼\s*수|(?:이\s*)?가능|능력)|만들\s*수")
+_OUTPUT = re.compile(r"(?:생산|제조)\s*(?:한다|하며|하고|했|해(?!\s*낼\s*수)|(?:하는\s*)?중|$)|만든다|만들었다|만들고")
 
 
-def _capacity_stated_as_output(cited: str, text: str) -> bool:
-    """Compare normalized quantities, including Korean multipliers and decimal values."""
-    capacities = [t.value for t, tail in _quantities(cited)
-                  if _CAN_PRODUCE.search(cited[:t.start]) or _CAPACITY.search(tail)]
-    if not capacities:
-        return False
-    for token, tail in _quantities(text):
-        value, unit, _ = token.value
-        if not any(value == n and (not unit or not u or unit == u) for n, u, _ in capacities):
-            continue
-        if _OUTPUT.search(tail) or re.search(r"(?:생산|제조)량[은이]\s*(?:하루\s*)?$", text[:token.start]):
-            return True
-    return False
+def _production_kind(prefix: str, tail: str) -> str | None:
+    if _CAN_PRODUCE.search(prefix) or _CAPACITY.search(tail):
+        return "capacity"
+    if (_OUTPUT.search(tail) or re.search(r"(?:생산|제조)량[은이]\s*(?:하루\s*)?$", prefix)
+            or re.search(r"\b(?:produced|manufactured)\s+$", prefix, re.I)):
+        return "output"
+    return None
+
+
+_PERIODS = {"hour": "시간당|매시간", "day": "하루|매일|일일|일당", "week": "주당|매주|주간",
+            "month": "월당|매월|월간|한 달에", "year": "연간|매년|해마다"}
+
+
+def _period(text: str, token: Token, tail: str) -> str:
+    """Keep a rate with its own quantity, not a later employment figure."""
+    prefix = text[:token.start]
+    for period, terms in _PERIODS.items():
+        if (re.match(rf"\s*(?:[a-z]+\s+)?(?:per|an?|each)\s+{period}\b", tail, re.I)
+                or re.match(rf"[을를]?\s*(?:{terms})(?:에|로)?\s+(?:생산|제조|만들)", tail)
+                or re.search(rf"(?<![가-힣])(?:{terms})(?:에|로)?\s*(?:[가-힣]+\s+)?$", prefix)):
+            return period
+    return ""
 
 
 def _bound(text: str, token: Token) -> str:
     match = re.match(r"\s*(부터|까지)", text[token.end:])
-    return match[1] if match else ""
+    if match:
+        return match[1]
+    english = re.search(r"\b(by|until|through|from)\s+$", text[:token.start], re.I)
+    if english:
+        return "부터" if english[1].lower() == "from" else "까지"
+    return ""
 
 
-_LOCAL_ZONE = re.compile(rf"(?<!\w)({'|'.join(CITIES)}|UTC(?:[+-]\d\d:\d\d)?)\s*(?:현지\s*)?(?:시간|시각)?\s*$")
+_EN_CITIES = {zone.split("/")[-1].replace("_", " ").lower(): city for city, zone in CITIES.items()}
+_ZONE_NAME = rf"({'|'.join((*CITIES, *_EN_CITIES))}|UTC(?:[+-]\d\d:\d\d)?)"
+_LOCAL_ZONE = re.compile(rf"(?<!\w){_ZONE_NAME}\s*(?:현지\s*)?(?:시간|시각|time)?\s*$", re.I)
+_AFTER_ZONE = re.compile(rf"(?:\s+|\s*\(\s*){_ZONE_NAME}(?![a-z0-9])", re.I)
 
 
 def _zone(text: str, token: Token) -> str:
-    match = _LOCAL_ZONE.search(text[:token.start])
-    return match[1] if match else ""
+    match = _LOCAL_ZONE.search(text[:token.start]) or _AFTER_ZONE.match(text[token.end:])
+    return _EN_CITIES.get(match[1].lower(), match[1].upper()) if match else ""
 
 
 def _date_role(text: str, token: Token) -> str | None:
