@@ -19,6 +19,7 @@ import unicodedata
 
 _BRACKETED = re.compile(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】|<[^>]*>")
 _WORD = re.compile(r"\d+(?:[.,]\d+)*\w*|\w+")
+_STORY_PERIODS = (re.compile(r"[0-9]{4}년"), re.compile(r"[1-4]분기"))
 _PARTICLES = (
     "에서", "에게", "까지", "부터", "으로", "은", "는", "이", "가", "을", "를", "의", "에", "와", "과", "도", "로", "만",
 )
@@ -278,6 +279,15 @@ def group_match(item: StoryItem, other: StoryItem, rules: StoryRules) -> Match |
         or len(match.shared_words) < rules.group_min_shared_words
     ):
         return None
+    if rules.reject_number_mismatch:
+        words = title_words(item.title, rules)
+        other_words = title_words(other.title, rules)
+        for pattern in _STORY_PERIODS:
+            values = {word for word in words if pattern.fullmatch(word)}
+            if values:
+                other_values = {word for word in other_words if pattern.fullmatch(word)}
+                if other_values and values.isdisjoint(other_values):
+                    return None
     return match
 
 
