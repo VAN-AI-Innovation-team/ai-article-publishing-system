@@ -68,6 +68,22 @@ class GroupTests(unittest.TestCase):
         self.assertIsNone(suggest_group(third, {}, [second], RULES))
         self.assertIsNotNone(suggest_group(third, {}, [second], replace(RULES, reject_number_mismatch=False)))
 
+    def test_group_compares_years_and_quarters_independently(self) -> None:
+        first = story("a", "예시전자 2026년 2분기 영업이익 발표")
+        for period in ("2026년 3분기", "2027년 2분기"):
+            with self.subTest(period=period):
+                other = story("b", f"예시전자 {period} 영업이익 발표", 2)
+                self.assertIsNone(suggest_group(other, {}, [first], RULES))
+                disabled = replace(RULES, reject_number_mismatch=False)
+                self.assertIsNotNone(suggest_group(other, {}, [first], disabled))
+
+    def test_group_allows_missing_or_overlapping_periods(self) -> None:
+        first = story("a", "예시전자 2026년 2분기 영업이익 발표")
+        for period in ("2026년 2분기", "2026년", "2분기", "2025년 2026년 2분기", "2026년 1분기 2분기"):
+            with self.subTest(period=period):
+                other = story("b", f"예시전자 {period} 영업이익 발표", 2)
+                self.assertIsNotNone(suggest_group(other, {}, [first], RULES))
+
     def test_joining_requires_a_match_with_every_member(self) -> None:
         near = story("b", "예시전자 가상시 배터리 공장 신설 확정", 1)
         far = story("c", "예시전자 배터리 공장 화재 원인 조사", 1)
@@ -91,6 +107,12 @@ class FollowUpTests(unittest.TestCase):
     def test_later_report_is_suggested_with_time_order(self) -> None:
         found, = suggest_follow_ups(story("n", "예시전자 배터리 공장 착공", 72), [(BASE, "g")], RULES)
         self.assertEqual((found.earlier_item_id, found.group_id, found.match.hours_apart), ("a", "g", 72))
+
+    def test_follow_up_keeps_existing_number_comparison(self) -> None:
+        first = story("a", "예시전자 2026년 2분기 영업이익 발표")
+        later = story("b", "예시전자 2026년 3분기 영업이익 발표", 48)
+        found, = suggest_follow_ups(later, [(first, "g")], RULES)
+        self.assertEqual(found.earlier_item_id, first.item_id)
 
     def test_outside_the_conditions(self) -> None:
         title = "예시전자 배터리 공장 착공"
